@@ -24,6 +24,12 @@
   - 전체 대본을 시간과 함께 보여 주고, 재생 중인 문장을 강조합니다. 문장을 누르면 그 위치로 이동합니다.
   - 한 녹음 안에서 검색어가 나온 곳을 ▲▼로 옮겨 다니고, −10초·+10초·배속(1~2×) 버튼이 있습니다.
   - 녹음 목록을 통화·음성 메모·기타로 걸러 보고, 변환 상태(대기·변환 중·오류)를 확인할 수 있습니다.
+  - **날짜로 찾기**: 오늘·최근 7일·이번 달·올해 버튼, 또는 시작~끝 날짜를 직접 고릅니다. 내용 검색과 함께 쓸 수 있습니다.
+  - **이름으로 찾기**: 검색창의 "이름"을 고르면 파일 이름·상대 이름·한 줄 제목에서 찾습니다 (전화번호 일부도 됩니다).
+  - **테마**: HA 테마를 따르거나 라이트·다크·종이·숲·밤하늘·고대비 중에 고를 수 있고, 글자 크기도 4단계로 바꿉니다. 고른 값은 그 브라우저에 기억됩니다.
+- **Claude로 다듬기 (선택)**
+  - 녹음마다 **한 줄 제목**(무슨 일로 한 통화인지)을 붙이고, 받아쓰기 오류를 고친 **교정본**을 따로 저장합니다. 원문은 그대로 남고, 패널에서 "원문 보기"로 비교할 수 있습니다.
+  - Claude API 키를 쓰지 않습니다. 내 PC의 Claude Code 세션이 [스킬 문서](claude/SKILL.md)대로 대본을 읽고 다듬습니다 (세션 사용량으로 동작). 자세한 내용은 아래 "Claude로 다듬기"를 보세요.
 - **처리 방식**
   - 감시 폴더를 주기적으로 확인하고, 동기화가 끝난(크기가 더 안 바뀌는) 파일만 등록합니다.
   - ffmpeg로 무음 구간을 찾아 5~30초 조각으로 나누고, 한 번에 한 조각씩 STT에 보냅니다. 그래서 처리 중에도 HA가 느려지지 않습니다.
@@ -80,6 +86,26 @@ STT 엔진과 HA 기기 성능에 따라 크게 다릅니다. 참고로 인텔 N
 
 음성 비서와 같은 STT 엔진을 쓰면, 밀린 녹음을 처리하는 동안 음성 명령 응답이 조금 늦어질 수 있습니다. 그럴 땐 처리 시간대를 새벽으로 정해 두세요.
 
+## Claude로 다듬기
+
+Whisper 같은 STT는 소리만 듣고 받아쓰기 때문에, 통화 전체의 맥락을 알면 바로잡을 수 있는 실수(비슷한 발음, 사람·가게 이름, 금액)가 남습니다. 무음 구간에서 "시청해 주셔서 감사합니다" 같은 문장을 지어내기도 합니다. 이 단계는 Claude Code가 녹음 하나의 대본 전체를 읽고 세 번에 걸쳐 고칩니다.
+
+1. **맥락 잡기**: 전체를 다 읽고 용건, 자주 나오는 이름, 숫자 정보를 정리합니다. 다 읽기 전에는 고치지 않습니다.
+2. **교정 초안**: 잘못 들린 말, 이름 표기, 띄어쓰기만 고치고, 지어낸 문장은 숨깁니다. 요약이나 말투 다듬기는 하지 않습니다.
+3. **검증**: 고친 줄마다 원문과 비교해 소리도 비슷하지 않고 맥락 근거도 없으면 되돌립니다. 고친 대본으로 한 번 더 훑어 이름·숫자를 통일하고, 더 바뀌는 게 없으면 멈춥니다.
+
+LLM에게 받아쓰기를 고치게 하면 들리지 않은 말을 지어내는 "과잉 교정"이 가장 큰 위험이라는 연구가 많습니다. 그래서 2단계와 3단계는 "확신 없으면 원문 유지", "고친 근거 확인"에 무게를 뒀습니다.
+
+### 쓰는 법
+
+1. HA 관리자 계정으로 장기 토큰을 만듭니다 (프로필 → 보안 → 장기 액세스 토큰).
+2. PC에 Python과 `aiohttp`, Claude Code를 준비하고, 환경변수 `CALL_NOTE_HA_URL`(예: `http://homeassistant.local:8123`)과 `CALL_NOTE_HA_TOKEN`을 넣습니다.
+3. 이 레포의 `claude/SKILL.md`를 Claude Code 스킬로 등록하거나, 세션에서 "claude/SKILL.md대로 통화 노트 5건 다듬어 줘"라고 요청합니다.
+
+도우미 스크립트 `tools/call_note_refine.py`는 HA와 대본 파일을 주고받기만 하고, 다른 곳으로는 아무것도 보내지 않습니다. 저장이 끝나면 PC에 남은 대본 파일을 지웁니다. 제목과 교정본을 지우고 싶으면 `python tools/call_note_refine.py clear <번호>`를 쓰면 됩니다.
+
+> 대본은 Claude Code 세션(Anthropic 서비스)으로 전달됩니다. 녹음이 집 밖으로 나가지 않기를 원하면 이 단계는 쓰지 마세요. 받아쓰기·검색·재생은 이 단계 없이 모두 동작합니다.
+
 ## 개인정보·보안
 
 - 통화 녹음에는 **상대방의 목소리와 대화 내용**이 들어 있습니다. 녹음·보관·활용과 대본 공유는 사용하는 분 책임이며, 상대방의 사생활을 꼭 고려해 주세요.
@@ -92,7 +118,8 @@ STT 엔진과 HA 기기 성능에 따라 크게 다릅니다. 참고로 인텔 N
 
 - 누가 말했는지(화자 구분)는 나누지 않습니다.
 - 이동은 조각(5~30초) 단위입니다. 그래서 검색 결과를 누르면 그 조각 2초 전부터 재생합니다.
-- 받아쓰기 정확도는 STT 엔진에 달려 있습니다. 통화 음질이 나쁘면 틀린 글자가 꽤 나옵니다.
+- 받아쓰기 정확도는 STT 엔진에 달려 있습니다. 통화 음질이 나쁘면 틀린 글자가 꽤 나옵니다. "Claude로 다듬기"로 일부는 바로잡을 수 있지만, 아예 안 들린 말은 되살리지 못합니다.
+- Claude로 다듬기는 세션 사용량을 씁니다. 녹음이 수천 개면 여러 번에 나눠 돌려야 합니다.
 
 ## ☕ 후원
 
@@ -128,6 +155,8 @@ STT 엔진과 HA 기기 성능에 따라 크게 다릅니다. 참고로 인텔 N
 - Recordings are split at silences into 5–30 s pieces with ffmpeg and sent one piece at a time, so HA stays responsive. Newest recordings are processed first. Optional working hours.
 - Admin-only sidebar panel: space-insensitive keyword search with context, click a hit to play from two seconds before it, timed transcript with the current line highlighted, jump between matches, skip and speed buttons.
 - Audio is served through a signed, short-lived URL for one recording at a time, and only files inside the watched folders can be played. Originals are read only. Transcript text is never logged.
+- Search by date range (today, 7 days, month, year or custom) and by file name / other party / title. Six panel themes plus "follow HA", and four text sizes.
+- Optional Claude Code step (no API key: it runs in your own Claude Code session, see `claude/SKILL.md`): a one-line title per recording and a corrected transcript in three passes (read for context, draft fixes, verify each fix against the raw text and revert unsupported ones). Raw text is kept and searchable; the panel can show either.
 - Sensors (queue, transcribed, progress, last recording), actions (`rescan`, `retranscribe`, `retry_errors`) and the `ha_call_note_transcribed` event.
 - File names follow Samsung's defaults (`통화 <name>_YYMMDD_HHMMSS.m4a` for calls, `음성 YYMMDD_HHMMSS.m4a` for voice notes); anything else is listed as "other" with the file time.
 

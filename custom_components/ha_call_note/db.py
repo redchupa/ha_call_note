@@ -6,7 +6,7 @@ Pure module: no Home Assistant imports.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import json
 import os
 import re
@@ -49,6 +49,21 @@ CREATE INDEX IF NOT EXISTS idx_recordings_status ON recordings(status);
 CREATE INDEX IF NOT EXISTS idx_recordings_started ON recordings(started_at);
 """
 
+# Columns added after v0.2.0. Existing databases get them with ALTER TABLE.
+_ADDED_COLUMNS = {
+    "recordings": {
+        "title": "TEXT",  # one-line summary written by the refine step
+        "refined_at": "TEXT",
+        "refine_passes": "INTEGER",
+    },
+    "segments": {
+        "text_fixed": "TEXT",  # corrected text; NULL when the raw text was kept
+        "fixed_nospace": "TEXT",
+    },
+}
+
+MAX_TITLE = 120
+
 _SPACES = re.compile(r"\s+")
 
 
@@ -72,7 +87,15 @@ class NoteDB:
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.executescript(_SCHEMA)
+        self._migrate()
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        for table, columns in _ADDED_COLUMNS.items():
+            have = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+            for name, sql_type in columns.items():
+                if name not in have:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
 
     def close(self) -> None:
         with self._lock:
@@ -176,7 +199,8 @@ class NoteDB:
             self._conn.execute("DELETE FROM segments WHERE recording_id = ?", (rec_id,))
             cur = self._conn.execute(
                 "UPDATE recordings SET status = ?, progress = 0, plan = NULL,"
-                " error = NULL, done_at = NULL WHERE id = ?",
+                " error = NULL, done_at = NULL, title = NULL, refined_at = NULL,"
+                " refine_passes = NULL WHERE id = ?",
                 (STATUS_PENDING, rec_id),
             )
             self._conn.commit()
@@ -206,6 +230,9 @@ class NoteDB:
                 " FROM recordings WHERE status = ? LIMIT 1",
                 (STATUS_PROCESSING,),
             ).fetchone()
+            refined = self._conn.execute(
+                "SELECT COUNT(*) FROM recordings WHERE refined_at IS NOT NULL"
+            ).fetchone()[0]
             last = self._conn.execute(
                 "SELECT id, name, kind, who, started_at, duration, done_at"
                 " FROM recordings WHERE status = ? ORDER BY done_at DESC LIMIT 1",
@@ -215,22 +242,35 @@ class NoteDB:
             "pending": counts.get(STATUS_PENDING, 0) + counts.get(STATUS_PROCESSING, 0),
             "done": counts.get(STATUS_DONE, 0),
             "error": counts.get(STATUS_ERROR, 0),
+            "refined": int(refined),
             "current": dict(current) if current else None,
             "last": dict(last) if last else None,
         }
 
     def list_recordings(
-        self, kind: str | None = None, limit: int = 200, offset: int = 0
+        self,
+        kind: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        name: str | None = None,
     ) -> list[dict[str, Any]]:
+        """Newest first, optionally filtered by kind, date range and file name / person / title."""
+        where, args = _filters(kind, date_from, date_to, "")
+        if name and name.strip():
+            like = f"%{_like_escape(name.strip())}%"
+            where.append(
+                "(name LIKE ? ESCAPE '\\' OR who LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\')"
+            )
+            args += [like, like, like]
         sql = (
-            "SELECT id, name, kind, who, started_at, duration, status, progress, error"
-            " FROM recordings"
+            "SELECT id, name, kind, who, started_at, duration, status, progress, error,"
+            " title, refined_at FROM recordings"
         )
-        args: list[Any] = []
-        if kind:
-            sql += " WHERE kind = ?"
-            args.append(kind)
-        sql += " ORDER BY started_at DESC LIMIT ? OFFSET ?"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?"
         args += [limit, offset]
         with self._lock:
             return [dict(r) for r in self._conn.execute(sql, args)]
@@ -238,8 +278,8 @@ class NoteDB:
     def get_recording(self, rec_id: int) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, path, name, kind, who, started_at, duration, status, progress"
-                " FROM recordings WHERE id = ?",
+                "SELECT id, path, name, kind, who, started_at, duration, status, progress,"
+                " title, refined_at, refine_passes FROM recordings WHERE id = ?",
                 (rec_id,),
             ).fetchone()
         return dict(row) if row else None
@@ -249,28 +289,136 @@ class NoteDB:
             return [
                 dict(r)
                 for r in self._conn.execute(
-                    "SELECT idx, start_s, end_s, text FROM segments"
+                    "SELECT idx, start_s, end_s, text, text_fixed FROM segments"
                     " WHERE recording_id = ? ORDER BY idx",
                     (rec_id,),
                 )
             ]
 
-    def search(self, keyword: str, limit: int = 100) -> list[dict[str, Any]]:
-        """Segments whose text contains keyword, ignoring spaces. Newest first."""
+    def search(
+        self,
+        keyword: str,
+        limit: int = 100,
+        kind: str | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+    ) -> list[dict[str, Any]]:
+        """Segments whose raw or corrected text contains keyword, ignoring spaces. Newest first."""
         needle = squash(keyword)
         if not needle:
             return []
+        like = f"%{_like_escape(needle)}%"
+        where, args = _filters(kind, date_from, date_to, "r.")
+        where.insert(0, "(s.text_nospace LIKE ? ESCAPE '\\' OR s.fixed_nospace LIKE ? ESCAPE '\\')")
+        args = [like, like] + args
         with self._lock:
             rows = self._conn.execute(
-                "SELECT s.recording_id, s.idx, s.start_s, s.end_s, s.text,"
-                " r.name, r.kind, r.who, r.started_at, r.duration,"
-                " (SELECT text FROM segments p WHERE p.recording_id = s.recording_id"
-                "   AND p.idx = s.idx - 1) AS prev_text,"
-                " (SELECT text FROM segments n WHERE n.recording_id = s.recording_id"
-                "   AND n.idx = s.idx + 1) AS next_text"
+                "SELECT s.recording_id, s.idx, s.start_s, s.end_s,"
+                " COALESCE(NULLIF(s.text_fixed, ''), s.text) AS text, s.text AS raw_text,"
+                " r.name, r.kind, r.who, r.started_at, r.duration, r.title,"
+                " (SELECT COALESCE(NULLIF(p.text_fixed, ''), p.text) FROM segments p"
+                "   WHERE p.recording_id = s.recording_id AND p.idx = s.idx - 1) AS prev_text,"
+                " (SELECT COALESCE(NULLIF(n.text_fixed, ''), n.text) FROM segments n"
+                "   WHERE n.recording_id = s.recording_id AND n.idx = s.idx + 1) AS next_text"
                 " FROM segments s JOIN recordings r ON r.id = s.recording_id"
-                " WHERE s.text_nospace LIKE ? ESCAPE '\\'"
+                " WHERE " + " AND ".join(where) +
                 " ORDER BY r.started_at DESC, s.idx ASC LIMIT ?",
-                (f"%{_like_escape(needle)}%", limit),
+                [*args, limit],
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ---- refine step (title + corrected text, written by an outside helper) ----
+
+    def refine_queue(self, limit: int = 20) -> dict[str, Any]:
+        """Transcribed recordings without a title yet, newest first, with their size in characters."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT r.id, r.name, r.kind, r.who, r.started_at, r.duration,"
+                " (SELECT COUNT(*) FROM segments s WHERE s.recording_id = r.id) AS segments,"
+                " (SELECT COALESCE(SUM(LENGTH(s.text)), 0) FROM segments s"
+                "   WHERE s.recording_id = r.id) AS chars"
+                " FROM recordings r WHERE r.status = ? AND r.refined_at IS NULL"
+                " ORDER BY r.started_at DESC, r.id DESC LIMIT ?",
+                (STATUS_DONE, limit),
+            ).fetchall()
+            left = self._conn.execute(
+                "SELECT COUNT(*) FROM recordings WHERE status = ? AND refined_at IS NULL",
+                (STATUS_DONE,),
+            ).fetchone()[0]
+        return {"recordings": [dict(r) for r in rows], "remaining": int(left)}
+
+    def set_refined(
+        self, rec_id: int, title: str, fixes: list[tuple[int, str | None]], passes: int | None = None
+    ) -> int | None:
+        """Store the title and corrected segment texts. Raw text is never changed.
+
+        A fix equal to the raw text (or empty) clears the correction. A fix of None hides
+        the line (Whisper sometimes invents a sentence during silence); it is stored as ''.
+        Returns how many segments now carry a correction, or None for an unknown recording.
+        """
+        title = " ".join(title.split())[:MAX_TITLE]
+        with self._lock:
+            if not self._conn.execute("SELECT 1 FROM recordings WHERE id = ?", (rec_id,)).fetchone():
+                return None
+            raw = {
+                row["idx"]: row["text"]
+                for row in self._conn.execute(
+                    "SELECT idx, text FROM segments WHERE recording_id = ?", (rec_id,)
+                )
+            }
+            for idx, text in fixes:
+                if idx not in raw:
+                    continue
+                if text is None:
+                    fixed: str | None = ""  # hidden line
+                else:
+                    text = text.strip()
+                    fixed = None if not text or text == raw[idx].strip() else text
+                self._conn.execute(
+                    "UPDATE segments SET text_fixed = ?, fixed_nospace = ?"
+                    " WHERE recording_id = ? AND idx = ?",
+                    (fixed, squash(fixed) if fixed else None, rec_id, idx),
+                )
+            self._conn.execute(
+                "UPDATE recordings SET title = ?, refined_at = ?, refine_passes = ? WHERE id = ?",
+                (title or None, datetime.now().isoformat(timespec="seconds"), passes, rec_id),
+            )
+            count = self._conn.execute(
+                "SELECT COUNT(*) FROM segments WHERE recording_id = ? AND text_fixed IS NOT NULL",
+                (rec_id,),
+            ).fetchone()[0]
+            self._conn.commit()
+        return int(count)
+
+    def clear_refined(self, rec_id: int) -> bool:
+        """Drop title and corrections so the recording is refined again."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE segments SET text_fixed = NULL, fixed_nospace = NULL WHERE recording_id = ?",
+                (rec_id,),
+            )
+            cur = self._conn.execute(
+                "UPDATE recordings SET title = NULL, refined_at = NULL, refine_passes = NULL"
+                " WHERE id = ?",
+                (rec_id,),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+
+def _filters(
+    kind: str | None, date_from: date | None, date_to: date | None, prefix: str
+) -> tuple[list[str], list[Any]]:
+    """WHERE parts for kind and an inclusive local date range on started_at."""
+    where: list[str] = []
+    args: list[Any] = []
+    if kind:
+        where.append(f"{prefix}kind = ?")
+        args.append(kind)
+    if date_from:
+        where.append(f"{prefix}started_at >= ?")
+        args.append(date_from.isoformat())
+    if date_to:
+        where.append(f"{prefix}started_at < ?")
+        args.append((date_to + timedelta(days=1)).isoformat())
+    return where, args

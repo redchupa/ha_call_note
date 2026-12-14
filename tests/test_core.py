@@ -219,6 +219,102 @@ def test_list_filters_by_kind(store):
     assert [r["name"] for r in store.list_recordings("call")] == ["a.m4a"]
 
 
+def _done(store, path, kind, who, started, texts):
+    rid = store.add_recording(path, path.rsplit("/", 1)[-1], 1, kind, who, started)
+    store.set_plan(rid, 30.0 * len(texts), [(i * 30.0, i * 30.0 + 30) for i in range(len(texts))])
+    for i, text in enumerate(texts):
+        store.save_segment(rid, i, i * 30.0, i * 30.0 + 30, text, 100 * (i + 1) / len(texts))
+    store.finish(rid)
+    return rid
+
+
+def test_list_filters_by_date_and_name(store):
+    a = _done(store, "/m/홍길동_010-0000-0000_260301_101500.m4a", "call", "홍길동", datetime(2026, 3, 1, 10, 15), ["가"])
+    b = _done(store, "/m/메모_260310.m4a", "voice", None, datetime(2026, 3, 10, 23, 59), ["나"])
+    _done(store, "/m/x.m4a", "call", "김철수", datetime(2026, 4, 1), ["다"])
+    from datetime import date
+
+    ids = lambda rows: [r["id"] for r in rows]  # noqa: E731
+    # Inclusive range, whole days (23:59 on the last day still counts).
+    assert ids(store.list_recordings(date_from=date(2026, 3, 1), date_to=date(2026, 3, 10))) == [b, a]
+    assert ids(store.list_recordings(date_from=date(2026, 3, 2), date_to=date(2026, 3, 10))) == [b]
+    # Name search covers file name, other party and title; LIKE wildcards are literal.
+    assert ids(store.list_recordings(name="홍길")) == [a]
+    assert ids(store.list_recordings(name="010-0000")) == [a]
+    assert ids(store.list_recordings(name="%")) == []
+    store.set_refined(b, "택배 받을 곳 메모", [])
+    assert ids(store.list_recordings(name="택배")) == [b]
+    # Search takes the same filters.
+    assert [h["recording_id"] for h in store.search("가", date_to=date(2026, 3, 5))] == [a]
+    assert store.search("가", kind="voice") == []
+
+
+def test_refine_title_fixes_and_search(store):
+    rid = _done(
+        store, "/m/a.m4a", "call", "가", datetime(2026, 1, 2),
+        ["계약근은 월요일에", "시청해 주셔서 감사합니다", "네 알겠습니다"],
+    )
+    assert store.refine_queue()["remaining"] == 1
+    count = store.set_refined(
+        rid,
+        "  계약금   송금 —\n월요일 ",
+        [(0, "계약금은 월요일에"), (1, None), (2, " 네 알겠습니다 "), (99, "없는 줄")],
+        passes=3,
+    )
+    assert count == 2  # line 2 equals the raw text, line 99 does not exist
+    rec = store.get_recording(rid)
+    assert (rec["title"], rec["refine_passes"]) == ("계약금 송금 — 월요일", 3)
+    assert rec["refined_at"]
+    seg = {s["idx"]: s for s in store.transcript(rid)}
+    assert seg[0]["text"] == "계약근은 월요일에"  # raw text is never changed
+    assert seg[0]["text_fixed"] == "계약금은 월요일에"
+    assert seg[1]["text_fixed"] == ""  # hidden line
+    assert seg[2]["text_fixed"] is None
+
+    # Search finds corrected and raw wording, and shows the corrected text.
+    assert store.search("계약금")[0]["text"] == "계약금은 월요일에"
+    assert store.search("계약근")[0]["text"] == "계약금은 월요일에"
+    # A hidden line still matches its raw text but shows that text, not an empty line.
+    assert store.search("시청해")[0]["text"] == "시청해 주셔서 감사합니다"
+    assert store.refine_queue()["remaining"] == 0
+    assert store.stats()["refined"] == 1
+
+    assert store.clear_refined(rid)
+    assert store.get_recording(rid)["title"] is None
+    assert all(s["text_fixed"] is None for s in store.transcript(rid))
+    assert store.refine_queue()["remaining"] == 1
+    assert store.set_refined(9999, "x", []) is None
+    assert not store.clear_refined(9999)
+
+
+def test_refine_queue_skips_unfinished_and_is_newest_first(store):
+    old = _done(store, "/m/a.m4a", "call", None, datetime(2026, 1, 1), ["하나", "둘"])
+    new = _done(store, "/m/b.m4a", "call", None, datetime(2026, 1, 2), ["셋"])
+    store.add_recording("/m/c.m4a", "c.m4a", 1, "call", None, datetime(2026, 1, 3))
+    queue = store.refine_queue()
+    assert [r["id"] for r in queue["recordings"]] == [new, old]
+    assert (queue["recordings"][1]["segments"], queue["recordings"][1]["chars"]) == (2, 3)
+
+
+def test_old_database_gets_new_columns(tmp_path):
+    path = str(tmp_path / "notes.db")
+    store = db_mod.NoteDB(path)
+    store.close()
+    import sqlite3
+
+    conn = sqlite3.connect(path)
+    for table, cols in db_mod._ADDED_COLUMNS.items():
+        for col in cols:
+            conn.execute(f"ALTER TABLE {table} DROP COLUMN {col}")
+    conn.commit()
+    conn.close()
+
+    store = db_mod.NoteDB(path)  # migrates
+    rid = _done(store, "/m/a.m4a", "call", None, datetime(2026, 1, 1), ["가"])
+    assert store.set_refined(rid, "제목", [(0, "나")]) == 1
+    store.close()
+
+
 # ---- scanner --------------------------------------------------------------
 
 

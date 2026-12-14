@@ -1,7 +1,7 @@
-// 통화 노트 사이드바 패널 — 키워드 검색 → 그 시점부터 재생.
-// No build step and no external CDN: plain custom element, HA theme variables.
-// Every value from the database (names, transcript text) goes through esc()
-// before it reaches innerHTML.
+// 통화 노트 사이드바 패널 — 내용·이름·날짜로 찾고, 그 시점부터 재생.
+// No build step and no external CDN: plain custom element.
+// Every value from the database (names, titles, transcript text) goes through
+// esc() before it reaches innerHTML.
 
 const DOMAIN = "ha_call_note";
 const KIND_LABEL = { call: "통화", voice: "음성 메모", other: "기타" };
@@ -9,6 +9,43 @@ const PAGE = 100;
 const SEARCH_LIMIT = 500;
 const SIGN_SECONDS = 6 * 3600; // long enough to listen to a three-hour call
 const LEAD_IN = 2; // start playback a little before the matching sentence
+const STORE = "ha_call_note.prefs";
+
+// Panel colours. "ha" follows the Home Assistant theme; the others are fixed.
+const THEMES = {
+  ha: { label: "HA 테마" },
+  light: {
+    label: "라이트",
+    bg: "#f6f7f9", card: "#ffffff", text: "#1f2328", text2: "#5f6b7a", primary: "#2563eb", rgb: "37,99,235",
+    divider: "#e3e6ea", head: "#ffffff", headText: "#1f2328", mark: "rgba(255,193,7,.45)", onPrimary: "#ffffff",
+  },
+  dark: {
+    label: "다크",
+    bg: "#111318", card: "#1b1e25", text: "#e8eaed", text2: "#9aa3ad", primary: "#6aa8ff", rgb: "106,168,255",
+    divider: "#2c313a", head: "#1b1e25", headText: "#e8eaed", mark: "rgba(255,193,7,.35)", onPrimary: "#0b1220",
+  },
+  paper: {
+    label: "종이",
+    bg: "#f4ecd8", card: "#fbf6e9", text: "#3b3024", text2: "#7a6a55", primary: "#a0522d", rgb: "160,82,45",
+    divider: "#e2d6bb", head: "#efe3c6", headText: "#3b3024", mark: "rgba(214,158,46,.45)", onPrimary: "#fff8ec",
+  },
+  forest: {
+    label: "숲",
+    bg: "#eef3ee", card: "#ffffff", text: "#1d2b22", text2: "#5b6e61", primary: "#2e7d4f", rgb: "46,125,79",
+    divider: "#d5e0d7", head: "#2e7d4f", headText: "#ffffff", mark: "rgba(255,213,79,.55)", onPrimary: "#ffffff",
+  },
+  night: {
+    label: "밤하늘",
+    bg: "#0f1226", card: "#181c38", text: "#e6e8ff", text2: "#9aa0c8", primary: "#a78bfa", rgb: "167,139,250",
+    divider: "#2a2f55", head: "#181c38", headText: "#e6e8ff", mark: "rgba(250,204,21,.35)", onPrimary: "#140f2e",
+  },
+  contrast: {
+    label: "고대비",
+    bg: "#000000", card: "#000000", text: "#ffffff", text2: "#ffd400", primary: "#ffd400", rgb: "255,212,0",
+    divider: "#ffffff", head: "#000000", headText: "#ffffff", mark: "#ffd400", markText: "#000000", onPrimary: "#000000",
+  },
+};
+const FONT_SCALES = { "작게": 0.9, "보통": 1, "크게": 1.15, "아주 크게": 1.3 };
 
 const esc = (value) =>
   String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -87,7 +124,22 @@ function fmtDate(iso) {
   });
 }
 
-function title(rec) {
+const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+function datePreset(name) {
+  const today = new Date();
+  const from = new Date(today);
+  if (name === "today") return [ymd(today), ymd(today)];
+  if (name === "week") {
+    from.setDate(today.getDate() - 6);
+    return [ymd(from), ymd(today)];
+  }
+  if (name === "month") return [ymd(new Date(today.getFullYear(), today.getMonth(), 1)), ymd(today)];
+  if (name === "year") return [ymd(new Date(today.getFullYear(), 0, 1)), ymd(today)];
+  return ["", ""];
+}
+
+function who(rec) {
   if (rec.who) return rec.who;
   return String(rec.name || "").replace(/\.[^.]+$/, "") || "이름 없는 녹음";
 }
@@ -99,78 +151,119 @@ function statusBadge(rec) {
   return "";
 }
 
+function loadPrefs() {
+  try {
+    return { theme: "ha", font: "보통", raw: false, ...JSON.parse(localStorage.getItem(STORE) || "{}") };
+  } catch (_err) {
+    return { theme: "ha", font: "보통", raw: false };
+  }
+}
+
+function themeVars(name, font) {
+  const t = THEMES[name] || THEMES.ha;
+  const scale = FONT_SCALES[font] || 1;
+  if (!t.bg) {
+    return `--cn-bg: var(--primary-background-color); --cn-card: var(--card-background-color);
+      --cn-text: var(--primary-text-color); --cn-text2: var(--secondary-text-color);
+      --cn-primary: var(--primary-color); --cn-rgb: var(--rgb-primary-color, 3,169,244);
+      --cn-divider: var(--divider-color); --cn-head: var(--app-header-background-color, var(--primary-color));
+      --cn-head-text: var(--app-header-text-color, #fff); --cn-mark: rgba(255,193,7,.45); --cn-mark-text: inherit;
+      --cn-on-primary: var(--text-primary-color, #fff); --cn-scale: ${scale};`;
+  }
+  return `--cn-bg: ${t.bg}; --cn-card: ${t.card}; --cn-text: ${t.text}; --cn-text2: ${t.text2};
+    --cn-primary: ${t.primary}; --cn-rgb: ${t.rgb}; --cn-divider: ${t.divider}; --cn-head: ${t.head};
+    --cn-head-text: ${t.headText}; --cn-mark: ${t.mark}; --cn-mark-text: ${t.markText || "inherit"};
+    --cn-on-primary: ${t.onPrimary}; --cn-scale: ${scale};`;
+}
+
 const STYLE = `
-:host { display: block; height: 100%; background: var(--primary-background-color); color: var(--primary-text-color);
-  font-family: var(--paper-font-body1_-_font-family, Roboto, "Noto Sans KR", sans-serif); }
+:host { display: block; height: 100%; }
 * { box-sizing: border-box; }
-.app { display: flex; flex-direction: column; height: 100vh; }
-header { display: flex; align-items: center; gap: 4px; height: var(--header-height, 56px); padding: 0 12px 0 4px; flex: none;
-  background: var(--app-header-background-color, var(--primary-color)); color: var(--app-header-text-color, #fff);
-  border-bottom: var(--app-header-border-bottom, none); }
+.app { display: flex; flex-direction: column; height: 100vh; background: var(--cn-bg); color: var(--cn-text);
+  font-family: var(--paper-font-body1_-_font-family, Roboto, "Noto Sans KR", sans-serif); font-size: calc(14px * var(--cn-scale)); }
+header { display: flex; align-items: center; gap: 4px; height: var(--header-height, 56px); padding: 0 8px 0 4px; flex: none;
+  background: var(--cn-head); color: var(--cn-head-text); border-bottom: 1px solid var(--cn-divider); position: relative; }
 header h1 { font-size: 20px; font-weight: 400; margin: 0 0 0 12px; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 header .stats { font-size: 13px; opacity: .85; white-space: nowrap; }
 .toolbar { padding: 12px 16px 8px; display: flex; flex-direction: column; gap: 10px; flex: none; }
-.search { display: flex; align-items: center; gap: 8px; background: var(--card-background-color); border-radius: 24px;
-  padding: 0 6px 0 16px; height: 48px; border: 1px solid var(--divider-color); }
-.search:focus-within { border-color: var(--primary-color); box-shadow: 0 0 0 1px var(--primary-color); }
-.search input { flex: 1; border: 0; outline: 0; background: transparent; color: inherit; font: inherit; font-size: 16px; min-width: 0; }
-.search ha-icon { color: var(--secondary-text-color); }
-.chips { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-.chip { border: 1px solid var(--divider-color); background: var(--card-background-color); color: inherit; border-radius: 16px;
-  padding: 5px 14px; font: inherit; font-size: 13px; cursor: pointer; }
-.chip.on { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
-.chips .note { font-size: 13px; color: var(--secondary-text-color); margin-left: auto; }
+.search { display: flex; align-items: center; gap: 6px; background: var(--cn-card); border-radius: 24px;
+  padding: 0 6px 0 6px; height: 48px; border: 1px solid var(--cn-divider); }
+.search:focus-within { border-color: var(--cn-primary); box-shadow: 0 0 0 1px var(--cn-primary); }
+.search input { flex: 1; border: 0; outline: 0; background: transparent; color: inherit; font: inherit; font-size: calc(16px * var(--cn-scale)); min-width: 0; }
+.mode { display: inline-flex; background: rgba(127,127,127,.12); border-radius: 18px; padding: 3px; flex: none; }
+.mode button { border: 0; background: transparent; color: var(--cn-text2); font: inherit; font-size: 13px; padding: 5px 12px; border-radius: 15px; cursor: pointer; }
+.mode button.on { background: var(--cn-primary); color: var(--cn-on-primary); }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.chip { border: 1px solid var(--cn-divider); background: var(--cn-card); color: inherit; border-radius: 16px;
+  padding: 5px 12px; font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.chip.on { background: var(--cn-primary); border-color: var(--cn-primary); color: var(--cn-on-primary); }
+.sep { width: 1px; height: 22px; background: var(--cn-divider); margin: 0 2px; }
+.dates { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: var(--cn-text2); }
+.dates input { font: inherit; font-size: 13px; color: var(--cn-text); background: var(--cn-card); border: 1px solid var(--cn-divider);
+  border-radius: 8px; padding: 4px 6px; color-scheme: light dark; }
+.row .note { font-size: 13px; color: var(--cn-text2); margin-left: auto; }
 button.icon { border: 0; background: transparent; color: inherit; cursor: pointer; width: 40px; height: 40px; border-radius: 50%;
   display: inline-flex; align-items: center; justify-content: center; flex: none; }
 button.icon:hover { background: rgba(127,127,127,.15); }
-.body { flex: 1; display: grid; grid-template-columns: minmax(320px, 420px) 1fr; gap: 12px; padding: 0 16px 16px; min-height: 0; }
+.menu { position: absolute; right: 8px; top: calc(var(--header-height, 56px) - 4px); z-index: 10; background: var(--cn-card);
+  color: var(--cn-text); border: 1px solid var(--cn-divider); border-radius: 12px; padding: 12px; width: 280px;
+  box-shadow: 0 8px 24px rgba(0,0,0,.25); }
+.menu h3 { margin: 0 0 8px; font-size: 13px; font-weight: 500; color: var(--cn-text2); }
+.menu .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; margin-bottom: 12px; }
+.swatch { display: flex; align-items: center; gap: 8px; border: 1px solid var(--cn-divider); background: transparent; color: inherit;
+  border-radius: 10px; padding: 6px 8px; font: inherit; font-size: 13px; cursor: pointer; text-align: left; }
+.swatch.on { border-color: var(--cn-primary); box-shadow: 0 0 0 1px var(--cn-primary); }
+.swatch i { width: 22px; height: 22px; border-radius: 50%; flex: none; border: 1px solid rgba(127,127,127,.4); }
+.body { flex: 1; display: grid; grid-template-columns: minmax(320px, 440px) 1fr; gap: 12px; padding: 0 16px 16px; min-height: 0; }
 .body.narrow { grid-template-columns: 1fr; }
 .body.narrow.has-detail .list { display: none; }
 .body.narrow:not(.has-detail) .detail { display: none; }
 .list, .detail { overflow-y: auto; min-height: 0; }
-.card { background: var(--card-background-color); border-radius: var(--ha-card-border-radius, 12px);
-  box-shadow: var(--ha-card-box-shadow, none); border: var(--ha-card-border-width, 1px) solid var(--ha-card-border-color, var(--divider-color)); }
+.card { background: var(--cn-card); border-radius: var(--ha-card-border-radius, 12px); border: 1px solid var(--cn-divider); }
 .list .card { margin-bottom: 10px; overflow: hidden; }
-.list .card.sel { border-color: var(--primary-color); }
+.list .card.sel { border-color: var(--cn-primary); }
 .rec { display: block; width: 100%; text-align: left; border: 0; background: transparent; color: inherit; font: inherit;
-  padding: 12px 14px; cursor: pointer; border-bottom: 1px solid var(--divider-color); }
+  padding: 12px 14px; cursor: pointer; border-bottom: 1px solid var(--cn-divider); }
 .rec:last-child { border-bottom: 0; }
 .rec:hover, .hit:hover { background: rgba(127,127,127,.08); }
-.rec.sel { background: rgba(var(--rgb-primary-color, 3,169,244), .12); }
-.rec .top { display: flex; align-items: center; gap: 8px; }
-.rec .name { font-weight: 500; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.meta { font-size: 13px; color: var(--secondary-text-color); margin-top: 2px; }
+.rec.sel { background: rgba(var(--cn-rgb), .12); }
+.top { display: flex; align-items: center; gap: 8px; }
+.name { font-weight: 500; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.title { margin-top: 2px; line-height: 1.45; }
+.meta { font-size: calc(13px * var(--cn-scale)); color: var(--cn-text2); margin-top: 2px; }
 .badge { font-size: 11px; padding: 2px 8px; border-radius: 10px; background: rgba(127,127,127,.18); white-space: nowrap; }
-.badge.busy { background: rgba(var(--rgb-primary-color, 3,169,244), .2); color: var(--primary-color); }
+.badge.busy { background: rgba(var(--cn-rgb), .2); color: var(--cn-primary); }
 .badge.bad { background: rgba(219,68,55,.18); color: var(--error-color, #db4437); }
-.group-head { padding: 12px 14px 6px; display: flex; align-items: baseline; gap: 8px; cursor: pointer; }
-.group-head .name { font-weight: 500; flex: 1; }
+.badge.ok { background: rgba(var(--cn-rgb), .14); color: var(--cn-primary); }
+.group-head { padding: 12px 14px 0; cursor: pointer; }
 .hit { display: flex; gap: 10px; width: 100%; text-align: left; border: 0; background: transparent; color: inherit; font: inherit;
-  padding: 8px 14px; cursor: pointer; border-top: 1px solid var(--divider-color); line-height: 1.5; }
-.time { font-variant-numeric: tabular-nums; color: var(--primary-color); font-size: 13px; flex: none; min-width: 48px; padding-top: 1px; }
-.ctx { font-size: 14px; min-width: 0; }
-.dim { color: var(--secondary-text-color); }
-mark { background: rgba(255, 193, 7, .45); color: inherit; border-radius: 3px; padding: 0 1px; }
-.more { display: block; width: 100%; padding: 12px; border: 0; background: transparent; color: var(--primary-color); font: inherit; cursor: pointer; }
-.empty { padding: 32px 16px; text-align: center; color: var(--secondary-text-color); line-height: 1.6; }
+  padding: 8px 14px; cursor: pointer; border-top: 1px solid var(--cn-divider); line-height: 1.5; }
+.time { font-variant-numeric: tabular-nums; color: var(--cn-primary); font-size: calc(13px * var(--cn-scale)); flex: none; min-width: 48px; padding-top: 1px; }
+.ctx { min-width: 0; }
+mark { background: var(--cn-mark); color: var(--cn-mark-text); border-radius: 3px; padding: 0 1px; }
+.more { display: block; width: 100%; padding: 12px; border: 0; background: transparent; color: var(--cn-primary); font: inherit; cursor: pointer; }
+.empty { padding: 32px 16px; text-align: center; color: var(--cn-text2); line-height: 1.6; }
 .detail .card { display: flex; flex-direction: column; height: 100%; min-height: 360px; overflow: hidden; }
 .dhead { padding: 12px 14px 0; display: flex; align-items: flex-start; gap: 6px; }
 .dhead .t { flex: 1; min-width: 0; }
-.dhead h2 { font-size: 18px; font-weight: 500; margin: 6px 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.player { padding: 10px 14px; border-bottom: 1px solid var(--divider-color); display: flex; flex-direction: column; gap: 8px; }
+.dhead h2 { font-size: calc(18px * var(--cn-scale)); font-weight: 500; margin: 6px 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dhead .title { font-size: calc(15px * var(--cn-scale)); }
+.player { padding: 10px 14px; border-bottom: 1px solid var(--cn-divider); display: flex; flex-direction: column; gap: 8px; }
 audio { width: 100%; }
 .controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
 .controls .chip { padding: 3px 10px; }
-.controls label { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; color: var(--secondary-text-color); cursor: pointer; }
-.finder { display: flex; align-items: center; gap: 4px; color: var(--secondary-text-color); }
-.warn { font-size: 13px; color: var(--secondary-text-color); padding: 8px 14px 0; }
+.controls label { display: inline-flex; align-items: center; gap: 4px; color: var(--cn-text2); cursor: pointer; }
+.controls .grow { flex: 1; }
+.finder { display: flex; align-items: center; gap: 2px; color: var(--cn-text2); }
+.warn { font-size: 13px; color: var(--cn-text2); padding: 8px 14px 0; }
 .err { color: var(--error-color, #db4437); }
 .lines { overflow-y: auto; flex: 1; padding: 6px 0 24px; }
 .line { display: flex; gap: 10px; padding: 6px 14px; cursor: pointer; line-height: 1.6; border-left: 3px solid transparent; }
 .line:hover { background: rgba(127,127,127,.08); }
-.line.now { background: rgba(var(--rgb-primary-color, 3,169,244), .12); border-left-color: var(--primary-color); }
-.line.focus { outline: 2px solid rgba(255, 193, 7, .7); outline-offset: -2px; }
-.placeholder { display: flex; align-items: center; justify-content: center; height: 100%; color: var(--secondary-text-color); text-align: center; padding: 24px; }
+.line.now { background: rgba(var(--cn-rgb), .12); border-left-color: var(--cn-primary); }
+.line.focus { outline: 2px solid var(--cn-mark); outline-offset: -2px; }
+.line.fixed .txt { text-decoration: underline dotted rgba(var(--cn-rgb), .55); text-underline-offset: 4px; }
+.placeholder { display: flex; align-items: center; justify-content: center; height: 100%; color: var(--cn-text2); text-align: center; padding: 24px; line-height: 1.6; }
 `;
 
 class HaCallNotePanel extends HTMLElement {
@@ -179,8 +272,12 @@ class HaCallNotePanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._started = false;
     this._narrow = false;
-    this._kind = "";
+    this._prefs = loadPrefs();
+    this._mode = "text"; // "text": transcript search, "name": file name / person / title
     this._query = "";
+    this._kind = "";
+    this._from = "";
+    this._to = "";
     this._recordings = [];
     this._hasMore = false;
     this._hits = null;
@@ -196,7 +293,7 @@ class HaCallNotePanel extends HTMLElement {
       this._started = true;
       this._build();
       this._refreshStats();
-      this._loadList(true);
+      this._run();
     }
   }
 
@@ -214,86 +311,199 @@ class HaCallNotePanel extends HTMLElement {
 
   connectedCallback() {
     this._statsTimer = setInterval(() => this._refreshStats(), 60000);
+    this._onResize = () => this._applyLayout();
+    window.addEventListener("resize", this._onResize);
   }
 
   disconnectedCallback() {
     clearInterval(this._statsTimer);
+    window.removeEventListener("resize", this._onResize);
   }
 
   _ws(msg) {
     return this._hass.callWS(msg);
   }
 
+  _savePrefs() {
+    try {
+      localStorage.setItem(STORE, JSON.stringify(this._prefs));
+    } catch (_err) {
+      /* private mode: keep the choice for this visit only */
+    }
+  }
+
+  _$(id) {
+    return this.shadowRoot.getElementById(id);
+  }
+
   _build() {
     const root = this.shadowRoot;
     root.innerHTML = `
       <style>${STYLE}</style>
-      <div class="app">
+      <div class="app" id="app">
         <header><span id="menu"></span><h1>통화 노트</h1><span class="stats" id="stats"></span>
-          <button class="icon" id="refresh" title="새로 고침"><ha-icon icon="mdi:refresh"></ha-icon></button></header>
+          <button class="icon" id="themeBtn" title="테마"><ha-icon icon="mdi:palette-outline"></ha-icon></button>
+          <button class="icon" id="refresh" title="새로 고침"><ha-icon icon="mdi:refresh"></ha-icon></button>
+          <div class="menu" id="themeMenu" hidden></div>
+        </header>
         <div class="toolbar">
           <div class="search">
-            <ha-icon icon="mdi:magnify"></ha-icon>
-            <input id="q" type="search" placeholder="키워드로 검색 (예: 냉장고, 계약금)" autocomplete="off" enterkeyhint="search">
+            <div class="mode" id="mode">
+              <button data-mode="text" class="on" title="대본 내용에서 찾기">내용</button>
+              <button data-mode="name" title="파일 이름·상대·제목에서 찾기">이름</button>
+            </div>
+            <input id="q" type="search" autocomplete="off" enterkeyhint="search">
             <button class="icon" id="clear" title="지우기" hidden><ha-icon icon="mdi:close"></ha-icon></button>
+            <button class="icon" id="go" title="찾기"><ha-icon icon="mdi:magnify"></ha-icon></button>
           </div>
-          <div class="chips" id="chips">
+          <div class="row" id="kinds">
             <button class="chip on" data-kind="">전체</button>
             <button class="chip" data-kind="call">통화</button>
             <button class="chip" data-kind="voice">음성 메모</button>
             <button class="chip" data-kind="other">기타</button>
+            <span class="sep"></span>
+            <button class="chip on" data-preset="all">모든 날짜</button>
+            <button class="chip" data-preset="today">오늘</button>
+            <button class="chip" data-preset="week">최근 7일</button>
+            <button class="chip" data-preset="month">이번 달</button>
+            <button class="chip" data-preset="year">올해</button>
+            <span class="dates"><input type="date" id="from" title="시작 날짜"> ~ <input type="date" id="to" title="끝 날짜"></span>
             <span class="note" id="note"></span>
           </div>
         </div>
         <div class="body" id="body">
           <div class="list" id="list"></div>
-          <div class="detail" id="detail"><div class="card"><div class="placeholder">왼쪽에서 녹음이나 검색 결과를 고르면<br>여기서 대본을 보고 바로 들을 수 있어요.</div></div></div>
+          <div class="detail" id="detail">${this._placeholder()}</div>
         </div>
       </div>`;
+    this._applyTheme();
+    this._setPlaceholder();
 
     this._menu = document.createElement("ha-menu-button");
     this._menu.hass = this._hass;
     this._menu.narrow = this._narrow;
-    root.getElementById("menu").appendChild(this._menu);
+    this._$("menu").appendChild(this._menu);
 
-    const input = root.getElementById("q");
-    const clear = root.getElementById("clear");
+    const input = this._$("q");
+    const clear = this._$("clear");
     input.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") this._search(input.value);
+      if (ev.key === "Enter") this._submit();
       if (ev.key === "Escape") {
         input.value = "";
-        this._search("");
+        this._submit();
       }
     });
     input.addEventListener("input", () => {
       clear.hidden = !input.value;
-      if (!input.value && this._query) this._search("");
+      if (!input.value && this._query) this._submit();
     });
     clear.addEventListener("click", () => {
       input.value = "";
       clear.hidden = true;
-      this._search("");
+      this._submit();
       input.focus();
     });
-    root.getElementById("refresh").addEventListener("click", () => {
-      this._refreshStats();
-      if (this._query) this._search(this._query);
-      else this._loadList(true);
+    this._$("go").addEventListener("click", () => this._submit());
+    this._$("mode").addEventListener("click", (ev) => {
+      const b = ev.target.closest("button");
+      if (!b || b.dataset.mode === this._mode) return;
+      this._mode = b.dataset.mode;
+      this._$("mode").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+      this._setPlaceholder();
+      if (this._query) this._run();
     });
-    root.getElementById("chips").addEventListener("click", (ev) => {
+    this._$("refresh").addEventListener("click", () => {
+      this._refreshStats();
+      this._run();
+    });
+    this._$("kinds").addEventListener("click", (ev) => {
       const chip = ev.target.closest(".chip");
       if (!chip) return;
-      this._kind = chip.dataset.kind;
-      root.querySelectorAll("#chips .chip").forEach((c) => c.classList.toggle("on", c === chip));
-      if (this._query) this._renderList();
-      else this._loadList(true);
+      if (chip.dataset.kind !== undefined) {
+        this._kind = chip.dataset.kind;
+        this._$("kinds").querySelectorAll("[data-kind]").forEach((c) => c.classList.toggle("on", c === chip));
+      } else if (chip.dataset.preset) {
+        [this._from, this._to] = datePreset(chip.dataset.preset);
+        this._$("from").value = this._from;
+        this._$("to").value = this._to;
+        this._markPreset(chip.dataset.preset);
+      }
+      this._run();
     });
-    root.getElementById("list").addEventListener("click", (ev) => this._onListClick(ev));
+    for (const id of ["from", "to"]) {
+      this._$(id).addEventListener("change", () => {
+        this._from = this._$("from").value;
+        this._to = this._$("to").value;
+        if (this._from && this._to && this._from > this._to) {
+          [this._from, this._to] = [this._to, this._from];
+          this._$("from").value = this._from;
+          this._$("to").value = this._to;
+        }
+        this._markPreset(this._from || this._to ? "" : "all");
+        this._run();
+      });
+    }
+    this._$("themeBtn").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this._toggleThemeMenu();
+    });
+    this._$("themeMenu").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const b = ev.target.closest("button");
+      if (!b) return;
+      if (b.dataset.theme) this._prefs.theme = b.dataset.theme;
+      if (b.dataset.font) this._prefs.font = b.dataset.font;
+      this._savePrefs();
+      this._applyTheme();
+      this._renderThemeMenu();
+    });
+    this.shadowRoot.addEventListener("click", () => {
+      this._$("themeMenu").hidden = true;
+    });
+    this._$("list").addEventListener("click", (ev) => this._onListClick(ev));
     this._applyLayout();
   }
 
+  _placeholder() {
+    return `<div class="card"><div class="placeholder">왼쪽에서 녹음이나 검색 결과를 고르면<br>여기서 대본을 보고 바로 들을 수 있어요.</div></div>`;
+  }
+
+  _setPlaceholder() {
+    this._$("q").placeholder =
+      this._mode === "text" ? "대본에서 찾을 말 (예: 냉장고, 계약금)" : "파일 이름·상대 이름·제목으로 찾기";
+  }
+
+  _markPreset(name) {
+    this._$("kinds").querySelectorAll("[data-preset]").forEach((c) => c.classList.toggle("on", c.dataset.preset === name));
+  }
+
+  _applyTheme() {
+    this._$("app").setAttribute("style", themeVars(this._prefs.theme, this._prefs.font));
+  }
+
+  _toggleThemeMenu() {
+    const menu = this._$("themeMenu");
+    menu.hidden = !menu.hidden;
+    if (!menu.hidden) this._renderThemeMenu();
+  }
+
+  _renderThemeMenu() {
+    const swatches = Object.entries(THEMES)
+      .map(([key, t]) => {
+        const colour = t.bg
+          ? `background: linear-gradient(135deg, ${t.bg} 0 50%, ${t.primary} 50% 100%)`
+          : "background: conic-gradient(var(--primary-color) 0 25%, var(--card-background-color) 0 50%, var(--primary-background-color) 0 75%, var(--accent-color, #ff9800) 0)";
+        return `<button class="swatch${this._prefs.theme === key ? " on" : ""}" data-theme="${key}"><i style="${colour}"></i>${esc(t.label)}</button>`;
+      })
+      .join("");
+    const fonts = Object.keys(FONT_SCALES)
+      .map((f) => `<button class="chip${this._prefs.font === f ? " on" : ""}" data-font="${esc(f)}">${esc(f)}</button>`)
+      .join("");
+    this._$("themeMenu").innerHTML = `<h3>테마</h3><div class="grid">${swatches}</div><h3>글자 크기</h3><div class="row">${fonts}</div>`;
+  }
+
   _applyLayout() {
-    const body = this.shadowRoot.getElementById("body");
+    const body = this._$("body");
     if (!body) return;
     body.classList.toggle("narrow", this._narrow || window.innerWidth < 800);
     body.classList.toggle("has-detail", !!this._detail);
@@ -303,24 +513,45 @@ class HaCallNotePanel extends HTMLElement {
     try {
       const s = await this._ws({ type: `${DOMAIN}/stats` });
       const parts = [`완료 ${s.done.toLocaleString()}`];
+      if (s.refined) parts.push(`제목 ${s.refined.toLocaleString()}`);
       if (s.pending) parts.push(`대기 ${s.pending.toLocaleString()}`);
       if (s.error) parts.push(`오류 ${s.error.toLocaleString()}`);
-      this.shadowRoot.getElementById("stats").textContent = parts.join(" · ");
+      this._$("stats").textContent = parts.join(" · ");
     } catch (_err) {
       /* stats are decoration; the list shows the real error */
     }
   }
 
+  _filters() {
+    const f = {};
+    if (this._kind) f.kind = this._kind;
+    if (this._from) f.date_from = this._from;
+    if (this._to) f.date_to = this._to;
+    return f;
+  }
+
+  _submit() {
+    this._query = this._$("q").value.trim();
+    this._$("clear").hidden = !this._$("q").value;
+    this._run();
+  }
+
+  _run() {
+    if (this._mode === "text" && squash(this._query)) this._search();
+    else this._loadList(true);
+  }
+
   async _loadList(reset) {
     const token = ++this._loadToken;
-    const listEl = this.shadowRoot.getElementById("list");
+    const listEl = this._$("list");
+    this._hits = null;
     if (reset) {
       this._recordings = [];
       listEl.innerHTML = `<div class="empty">불러오는 중…</div>`;
     }
     try {
-      const msg = { type: `${DOMAIN}/list`, limit: PAGE, offset: this._recordings.length };
-      if (this._kind) msg.kind = this._kind;
+      const msg = { type: `${DOMAIN}/list`, limit: PAGE, offset: this._recordings.length, ...this._filters() };
+      if (this._mode === "name" && this._query) msg.name = this._query;
       const res = await this._ws(msg);
       if (token !== this._loadToken) return;
       this._recordings = this._recordings.concat(res.recordings);
@@ -331,62 +562,55 @@ class HaCallNotePanel extends HTMLElement {
     }
   }
 
-  async _search(raw) {
-    const query = raw.trim();
-    this._query = query;
-    const root = this.shadowRoot;
-    root.getElementById("clear").hidden = !root.getElementById("q").value;
-    if (!query) {
-      this._hits = null;
-      this._loadList(true);
-      return;
-    }
-    if (!squash(query)) return;
+  async _search() {
     const token = ++this._loadToken;
-    root.getElementById("list").innerHTML = `<div class="empty">검색 중…</div>`;
+    this._$("list").innerHTML = `<div class="empty">검색 중…</div>`;
     try {
-      const res = await this._ws({ type: `${DOMAIN}/search`, keyword: query, limit: SEARCH_LIMIT });
+      const res = await this._ws({ type: `${DOMAIN}/search`, keyword: this._query, limit: SEARCH_LIMIT, ...this._filters() });
       if (token !== this._loadToken) return;
       this._hits = res.hits;
       this._renderList();
     } catch (err) {
-      if (token === this._loadToken) root.getElementById("list").innerHTML = `<div class="empty err">검색하지 못했어요: ${esc(err.message || err)}</div>`;
+      if (token === this._loadToken) this._$("list").innerHTML = `<div class="empty err">검색하지 못했어요: ${esc(err.message || err)}</div>`;
     }
   }
 
+  _recHead(rec, extra = "") {
+    const title = rec.title ? `<div class="title">${esc(rec.title)}</div>` : "";
+    return `<div class="top"><span class="name">${esc(who(rec))}</span>${extra}</div>${title}`;
+  }
+
   _renderList() {
-    const listEl = this.shadowRoot.getElementById("list");
-    const note = this.shadowRoot.getElementById("note");
+    const listEl = this._$("list");
+    const note = this._$("note");
     const selId = this._detail?.rec.id;
+    const filtered = this._kind || this._from || this._to;
 
     if (this._hits) {
-      const hits = this._kind ? this._hits.filter((h) => h.kind === this._kind) : this._hits;
       const groups = new Map();
-      for (const h of hits) {
+      for (const h of this._hits) {
         if (!groups.has(h.recording_id)) groups.set(h.recording_id, { rec: h, hits: [] });
         groups.get(h.recording_id).hits.push(h);
       }
       const capped = this._hits.length >= SEARCH_LIMIT ? " (최근 것부터 일부만)" : "";
-      note.textContent = `${groups.size.toLocaleString()}개 녹음 · ${hits.length.toLocaleString()}곳${capped}`;
-      if (!hits.length) {
-        listEl.innerHTML = `<div class="empty">“${esc(this._query)}”이(가) 나온 곳이 없어요.<br>띄어쓰기는 무시하고 찾아요. 아직 변환되지 않은 녹음은 검색되지 않아요.</div>`;
+      note.textContent = `${groups.size.toLocaleString()}개 녹음 · ${this._hits.length.toLocaleString()}곳${capped}`;
+      if (!this._hits.length) {
+        listEl.innerHTML = `<div class="empty">“${esc(this._query)}”이(가) 나온 곳이 없어요.<br>띄어쓰기는 무시하고 찾아요. 아직 변환되지 않은 녹음은 검색되지 않아요.${filtered ? "<br>종류·날짜 조건도 확인해 보세요." : ""}</div>`;
         return;
       }
       listEl.innerHTML = [...groups.values()]
-        .map(({ rec, hits: list }) => {
-          const rows = list
+        .map(({ rec, hits }) => {
+          const rows = hits
             .map(
               (h) => `<button class="hit" data-rec="${h.recording_id}" data-idx="${h.idx}" data-start="${h.start_s}">
-                <span class="time">${fmtTime(h.start_s)}</span>
-                <span class="ctx">${snippet(h, this._query)}</span>
-              </button>`,
+                <span class="time">${fmtTime(h.start_s)}</span><span class="ctx">${snippet(h, this._query)}</span></button>`,
             )
             .join("");
           return `<div class="card${rec.recording_id === selId ? " sel" : ""}">
-              <div class="group-head" data-rec="${rec.recording_id}" data-start="${list[0].start_s}" data-idx="${list[0].idx}">
-                <span class="name">${esc(title(rec))}</span><span class="badge">${esc(KIND_LABEL[rec.kind] || "")}</span>
+              <div class="group-head" data-rec="${rec.recording_id}" data-start="${hits[0].start_s}" data-idx="${hits[0].idx}">
+                ${this._recHead(rec, `<span class="badge">${esc(KIND_LABEL[rec.kind] || "")}</span>`)}
+                <div class="meta" style="padding-bottom:8px">${fmtDate(rec.started_at)}${rec.duration ? ` · ${fmtDuration(rec.duration)}` : ""} · ${hits.length}곳</div>
               </div>
-              <div class="meta" style="padding:0 14px 8px">${fmtDate(rec.started_at)}${rec.duration ? ` · ${fmtDuration(rec.duration)}` : ""} · ${list.length}곳</div>
               ${rows}
             </div>`;
         })
@@ -394,15 +618,20 @@ class HaCallNotePanel extends HTMLElement {
       return;
     }
 
-    note.textContent = this._recordings.length ? `최근 녹음${this._hasMore ? "" : ` ${this._recordings.length.toLocaleString()}개`}` : "";
+    note.textContent = this._recordings.length
+      ? `${this._mode === "name" && this._query ? "찾은" : "최근"} 녹음 ${this._recordings.length.toLocaleString()}${this._hasMore ? "+" : ""}개`
+      : "";
     if (!this._recordings.length) {
-      listEl.innerHTML = `<div class="empty">아직 등록된 녹음이 없어요.<br>녹음 폴더에 파일이 들어오면 자동으로 나타나요.</div>`;
+      listEl.innerHTML =
+        this._query || filtered
+          ? `<div class="empty">조건에 맞는 녹음이 없어요.</div>`
+          : `<div class="empty">아직 등록된 녹음이 없어요.<br>녹음 폴더에 파일이 들어오면 자동으로 나타나요.</div>`;
       return;
     }
     const rows = this._recordings
       .map(
         (r) => `<button class="rec${r.id === selId ? " sel" : ""}" data-rec="${r.id}">
-          <div class="top"><span class="name">${esc(title(r))}</span>${statusBadge(r)}</div>
+          ${this._recHead(r, statusBadge(r))}
           <div class="meta">${esc(KIND_LABEL[r.kind] || "")} · ${fmtDate(r.started_at)}${r.duration ? ` · ${fmtDuration(r.duration)}` : ""}</div>
         </button>`,
       )
@@ -424,8 +653,8 @@ class HaCallNotePanel extends HTMLElement {
   }
 
   async _openDetail(recId, start, focusIdx, keyword) {
-    const detailEl = this.shadowRoot.getElementById("detail");
-    const same = this._detail && this._detail.rec.id === recId;
+    const detailEl = this._$("detail");
+    const same = this._detail && this._detail.rec.id === recId && this._detail.segments;
     if (same && start !== null) {
       // Same recording already open: just jump, keep the player running.
       this._detail.focusIdx = focusIdx;
@@ -437,7 +666,7 @@ class HaCallNotePanel extends HTMLElement {
     }
     const token = ++this._detailToken;
     detailEl.innerHTML = `<div class="card"><div class="placeholder">대본을 불러오는 중…</div></div>`;
-    this._detail = { rec: { id: recId }, segments: [], keyword, focusIdx };
+    this._detail = { rec: { id: recId }, segments: null, keyword, focusIdx };
     this._applyLayout();
     this._renderList();
     try {
@@ -446,7 +675,8 @@ class HaCallNotePanel extends HTMLElement {
         this._ws({ type: "auth/sign_path", path: `/api/${DOMAIN}/audio/${recId}`, expires: SIGN_SECONDS }),
       ]);
       if (token !== this._detailToken) return;
-      this._detail = { rec: data.recording, segments: data.segments.filter((s) => s.text), keyword, focusIdx };
+      const segments = data.segments.filter((s) => s.text || s.text_fixed);
+      this._detail = { rec: data.recording, segments, keyword, focusIdx };
       this._renderDetail(signed.path, start);
       this._renderList();
     } catch (err) {
@@ -455,28 +685,41 @@ class HaCallNotePanel extends HTMLElement {
   }
 
   _closeDetail() {
-    const audio = this.shadowRoot.getElementById("audio");
+    const audio = this._$("audio");
     if (audio) audio.pause();
     this._detail = null;
-    this.shadowRoot.getElementById("detail").innerHTML = `<div class="card"><div class="placeholder">왼쪽에서 녹음이나 검색 결과를 고르면<br>여기서 대본을 보고 바로 들을 수 있어요.</div></div>`;
+    this._$("detail").innerHTML = this._placeholder();
     this._applyLayout();
     this._renderList();
   }
 
+  _lineText(seg) {
+    return this._prefs.raw || seg.text_fixed == null ? seg.text : seg.text_fixed;
+  }
+
   _renderDetail(audioUrl, start) {
-    const { rec } = this._detail;
-    const detailEl = this.shadowRoot.getElementById("detail");
+    const { rec, segments } = this._detail;
+    const detailEl = this._$("detail");
+    const fixedCount = segments.filter((s) => s.text_fixed != null).length;
     const unfinished =
       rec.status === "done"
         ? ""
         : rec.status === "error"
           ? `<div class="warn err">변환 중 오류가 난 녹음이에요. 들을 수는 있어요.</div>`
           : `<div class="warn">아직 변환 중이에요 (${Math.floor(rec.progress || 0)}%). 지금까지 된 부분만 보여요.</div>`;
+    const refined = rec.refined_at
+      ? `<span class="badge ok" title="다듬은 날짜 ${esc(rec.refined_at)}">다듬음 · 교정 ${fixedCount}곳</span>`
+      : "";
+    const rawToggle = fixedCount
+      ? `<label title="받아쓰기 원문과 다듬은 대본을 바꿔 봅니다"><input type="checkbox" id="raw"${this._prefs.raw ? " checked" : ""}> 원문 보기</label>`
+      : "";
     detailEl.innerHTML = `<div class="card">
         <div class="dhead">
           <button class="icon" id="back" title="목록으로"><ha-icon icon="mdi:arrow-left"></ha-icon></button>
-          <div class="t"><h2>${esc(title(rec))}</h2>
-            <div class="meta">${esc(KIND_LABEL[rec.kind] || "")} · ${fmtDate(rec.started_at)}${rec.duration ? ` · ${fmtDuration(rec.duration)}` : ""}</div></div>
+          <div class="t"><h2>${esc(who(rec))}</h2>
+            ${rec.title ? `<div class="title">${esc(rec.title)}</div>` : ""}
+            <div class="meta">${esc(KIND_LABEL[rec.kind] || "")} · ${fmtDate(rec.started_at)}${rec.duration ? ` · ${fmtDuration(rec.duration)}` : ""} ${refined}</div>
+            <div class="meta" title="파일 이름">${esc(rec.name || "")}</div></div>
         </div>
         ${unfinished}
         <div class="player">
@@ -489,6 +732,8 @@ class HaCallNotePanel extends HTMLElement {
             <button class="chip" data-rate="1.5">1.5×</button>
             <button class="chip" data-rate="2">2×</button>
             <span class="finder" id="finder"></span>
+            <span class="grow"></span>
+            ${rawToggle}
             <label><input type="checkbox" id="follow" checked> 따라가기</label>
           </div>
         </div>
@@ -498,12 +743,16 @@ class HaCallNotePanel extends HTMLElement {
     const audio = detailEl.querySelector("#audio");
     this._nowIdx = -1;
     audio.addEventListener("timeupdate", () => this._onTime(audio.currentTime));
-    audio.addEventListener("error", () => {
-      const warn = document.createElement("div");
-      warn.className = "warn err";
-      warn.textContent = "녹음 파일을 재생할 수 없어요. 파일이 옮겨졌거나 브라우저가 지원하지 않는 형식일 수 있어요.";
-      detailEl.querySelector(".player").prepend(warn);
-    }, { once: true });
+    audio.addEventListener(
+      "error",
+      () => {
+        const warn = document.createElement("div");
+        warn.className = "warn err";
+        warn.textContent = "녹음 파일을 재생할 수 없어요. 파일이 옮겨졌거나 브라우저가 지원하지 않는 형식일 수 있어요.";
+        detailEl.querySelector(".player").prepend(warn);
+      },
+      { once: true },
+    );
     if (start !== null && start !== undefined) {
       audio.addEventListener("loadedmetadata", () => this._seek(start - LEAD_IN, true), { once: true });
     }
@@ -520,6 +769,12 @@ class HaCallNotePanel extends HTMLElement {
       }
       if (b.dataset.find) this._jumpMatch(Number(b.dataset.find));
     });
+    detailEl.querySelector("#raw")?.addEventListener("change", (ev) => {
+      this._prefs.raw = ev.target.checked;
+      this._savePrefs();
+      this._renderLines();
+      this._onTime(audio.currentTime);
+    });
     detailEl.querySelector('[data-rate="1"]').classList.add("on");
     detailEl.querySelector("#lines").addEventListener("click", (ev) => {
       const line = ev.target.closest(".line");
@@ -531,28 +786,36 @@ class HaCallNotePanel extends HTMLElement {
 
   _renderLines() {
     const { segments, keyword, focusIdx } = this._detail;
-    const linesEl = this.shadowRoot.getElementById("lines");
+    const linesEl = this._$("lines");
     if (!linesEl) return;
     if (!segments.length) {
       linesEl.innerHTML = `<div class="empty">아직 변환된 문장이 없어요. 재생은 할 수 있어요.</div>`;
     } else {
       linesEl.innerHTML = segments
-        .map(
-          (s) => `<div class="line${s.idx === focusIdx ? " focus" : ""}" data-idx="${s.idx}" data-start="${s.start_s}">
-            <span class="time">${fmtTime(s.start_s)}</span><span>${highlight(s.text, keyword)}</span></div>`,
-        )
+        .filter((s) => this._prefs.raw || s.text_fixed !== "")
+        .map((s) => {
+          const fixed = !this._prefs.raw && s.text_fixed != null;
+          const tip = fixed ? ` title="원문: ${esc(s.text)}"` : "";
+          return `<div class="line${s.idx === focusIdx ? " focus" : ""}${fixed ? " fixed" : ""}" data-idx="${s.idx}" data-start="${s.start_s}"${tip}>
+            <span class="time">${fmtTime(s.start_s)}</span><span class="txt">${highlight(this._lineText(s), keyword)}</span></div>`;
+        })
         .join("");
     }
-    // Matches of the search word inside this recording, for ◀ ▶ jumping.
+    // Matches of the search word inside this recording (raw or corrected), for ▲▼ jumping.
     const re = keyword ? keywordRegex(keyword) : null;
-    this._detail.matches = re ? segments.filter((s) => { re.lastIndex = 0; return re.test(s.text); }) : [];
+    const hit = (text) => {
+      if (!re || !text) return false;
+      re.lastIndex = 0;
+      return re.test(text);
+    };
+    this._detail.matches = re ? segments.filter((s) => hit(s.text) || hit(s.text_fixed)) : [];
     this._detail.matchPos = Math.max(0, this._detail.matches.findIndex((s) => s.idx === focusIdx));
     this._renderFinder();
     this._nowIdx = -1;
   }
 
   _renderFinder() {
-    const finder = this.shadowRoot.getElementById("finder");
+    const finder = this._$("finder");
     if (!finder) return;
     const { matches, matchPos, keyword } = this._detail;
     if (!matches.length) {
@@ -577,7 +840,7 @@ class HaCallNotePanel extends HTMLElement {
   }
 
   _seek(seconds, play) {
-    const audio = this.shadowRoot.getElementById("audio");
+    const audio = this._$("audio");
     if (!audio) return;
     const target = Math.max(0, seconds);
     audio.currentTime = Number.isFinite(audio.duration) ? Math.min(target, audio.duration) : target;
@@ -606,13 +869,13 @@ class HaCallNotePanel extends HTMLElement {
     const idx = found >= 0 && t < segs[found].end_s + 1 ? segs[found].idx : -1;
     if (idx === this._nowIdx) return;
     this._nowIdx = idx;
-    const linesEl = this.shadowRoot.getElementById("lines");
+    const linesEl = this._$("lines");
     linesEl.querySelector(".line.now")?.classList.remove("now");
     if (idx < 0) return;
     const line = linesEl.querySelector(`.line[data-idx="${idx}"]`);
     if (!line) return;
     line.classList.add("now");
-    if (this.shadowRoot.getElementById("follow")?.checked) {
+    if (this._$("follow")?.checked) {
       const box = linesEl.getBoundingClientRect();
       const r = line.getBoundingClientRect();
       if (r.top < box.top || r.bottom > box.bottom) line.scrollIntoView({ block: "center", behavior: "smooth" });

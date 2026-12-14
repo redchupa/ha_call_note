@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Call Note refine helper: carries transcripts between Home Assistant and a Claude Code session.
+
+No language model runs here and nothing is sent anywhere but your own Home Assistant.
+The Claude Code session that follows claude/SKILL.md reads the transcript file this
+script writes, corrects it, and writes a small JSON answer that `push` sends back.
+
+Connection settings come from environment variables, or from a .env file (--env):
+  CALL_NOTE_HA_URL   (or HA_LOCAL_URL / HA_URL)   e.g. http://homeassistant.local:8123
+  CALL_NOTE_HA_TOKEN (or HA_TOKEN)                a long-lived token of an admin user
+The token is never printed.
+
+  python call_note_refine.py queue [--limit 10]
+  python call_note_refine.py source 123            -> writes a transcript file, prints its path
+  python call_note_refine.py push 123 answer.json  -> stores title + corrections, deletes both files
+  python call_note_refine.py clear 123             -> forget title + corrections (raw text stays)
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+
+DOMAIN = "ha_call_note"
+WORK_DIR = Path(tempfile.gettempdir()) / "call_note_refine"
+MAX_TITLE = 120
+
+
+def load_env(path: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        values[key.strip()] = value.strip().strip('"').strip("'")
+    return values
+
+
+def connection(env_file: str | None) -> tuple[str, str]:
+    values = {**(load_env(env_file) if env_file else {}), **os.environ}
+    url = values.get("CALL_NOTE_HA_URL") or values.get("HA_LOCAL_URL") or values.get("HA_URL")
+    token = values.get("CALL_NOTE_HA_TOKEN") or values.get("HA_TOKEN")
+    if not url or not token:
+        sys.exit("Set CALL_NOTE_HA_URL and CALL_NOTE_HA_TOKEN (or pass --env with HA_URL / HA_TOKEN).")
+    url = url.rstrip("/")
+    if url.startswith("http"):
+        url = "ws" + url[4:]
+    return url + "/api/websocket", token
+
+
+class HomeAssistant:
+    def __init__(self, url: str, token: str) -> None:
+        self._url = url
+        self._token = token
+        self._next = 0
+
+    async def __aenter__(self) -> "HomeAssistant":
+        self._session = aiohttp.ClientSession()
+        try:
+            self._ws = await self._session.ws_connect(self._url, max_msg_size=0, heartbeat=30)
+            await self._ws.receive_json()  # auth_required
+            await self._ws.send_json({"type": "auth", "access_token": self._token})
+            reply = await self._ws.receive_json()
+        except Exception:
+            await self._session.close()
+            raise
+        if reply.get("type") != "auth_ok":
+            await self._session.close()
+            sys.exit("Home Assistant refused the token.")
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self._ws.close()
+        await self._session.close()
+
+    async def call(self, kind: str, **payload: Any) -> Any:
+        self._next += 1
+        await self._ws.send_json({"id": self._next, "type": f"{DOMAIN}/{kind}", **payload})
+        while True:
+            msg = await self._ws.receive_json()
+            if msg.get("id") != self._next:
+                continue
+            if not msg.get("success"):
+                err = msg.get("error") or {}
+                sys.exit(f"{kind} failed: {err.get('code')} {err.get('message')}")
+            return msg.get("result")
+
+
+def clock(seconds: float) -> str:
+    s = int(seconds or 0)
+    h, m = divmod(s // 60, 60)
+    return f"{h}:{m:02d}:{s % 60:02d}" if h else f"{m}:{s % 60:02d}"
+
+
+def source_path(rec_id: int) -> Path:
+    return WORK_DIR / f"recording_{rec_id}.txt"
+
+
+async def cmd_queue(ha: HomeAssistant, args: argparse.Namespace) -> None:
+    res = await ha.call("refine_queue", limit=args.limit)
+    print(f"waiting: {res['remaining']}")
+    print("id\tstarted\tlength\tsegments\tchars\tkind")
+    for r in res["recordings"]:
+        print(f"{r['id']}\t{r['started_at']}\t{clock(r['duration'] or 0)}\t{r['segments']}\t{r['chars']}\t{r['kind']}")
+
+
+async def cmd_source(ha: HomeAssistant, args: argparse.Namespace) -> None:
+    res = await ha.call("transcript", recording_id=args.id)
+    rec, segments = res["recording"], res["segments"]
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    out = Path(args.out) if args.out else source_path(args.id)
+    lines = [
+        f"# recording {rec['id']} | kind {rec.get('kind')} | started {rec.get('started_at')}"
+        f" | length {clock(rec.get('duration') or 0)} | other party {rec.get('who') or '-'}",
+        "# idx<TAB>time<TAB>raw STT text",
+    ]
+    chars = 0
+    for seg in segments:
+        text = " ".join((seg.get("text") or "").split())
+        chars += len(text)
+        lines.append(f"{seg['idx']}\t{clock(seg['start_s'])}\t{text}")
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"file: {out}")
+    print(f"segments: {len(segments)}  chars: {chars}  status: {rec.get('status')}")
+
+
+def read_answer(path: Path) -> dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    title = " ".join(str(data.get("title", "")).split())
+    if not title:
+        sys.exit("answer has no title")
+    fixes = []
+    for fix in data.get("fixes", []):
+        idx = int(fix["idx"])
+        if fix.get("drop"):
+            fixes.append({"idx": idx, "drop": True})
+        else:
+            fixes.append({"idx": idx, "text": str(fix["text"])})
+    answer: dict[str, Any] = {"title": title[:MAX_TITLE], "fixes": fixes}
+    if "passes" in data:
+        answer["passes"] = int(data["passes"])
+    return answer
+
+
+async def cmd_push(ha: HomeAssistant, args: argparse.Namespace) -> None:
+    path = Path(args.answer)
+    answer = read_answer(path)
+    res = await ha.call("set_refined", recording_id=args.id, **answer)
+    print(f"stored: title + {res['corrected_segments']} corrected lines")
+    if not args.keep:
+        # Transcripts are private: do not leave copies lying around on this PC.
+        path.unlink(missing_ok=True)
+        source_path(args.id).unlink(missing_ok=True)
+
+
+async def cmd_clear(ha: HomeAssistant, args: argparse.Namespace) -> None:
+    await ha.call("clear_refined", recording_id=args.id)
+    print("cleared")
+
+
+async def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--env", help=".env file with HA_URL / HA_TOKEN")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("queue")
+    p.add_argument("--limit", type=int, default=10)
+    p = sub.add_parser("source")
+    p.add_argument("id", type=int)
+    p.add_argument("--out")
+    p = sub.add_parser("push")
+    p.add_argument("id", type=int)
+    p.add_argument("answer")
+    p.add_argument("--keep", action="store_true", help="keep the answer and transcript files")
+    p = sub.add_parser("clear")
+    p.add_argument("id", type=int)
+    args = parser.parse_args()
+
+    url, token = connection(args.env)
+    async with HomeAssistant(url, token) as ha:
+        await {"queue": cmd_queue, "source": cmd_source, "push": cmd_push, "clear": cmd_clear}[args.cmd](ha, args)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
