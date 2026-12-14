@@ -53,9 +53,14 @@ const esc = (value) =>
 
 const squash = (text) => String(text ?? "").replace(/\s+/g, "");
 
+// One pattern for the whole phrase and for each word of it, spaces ignored.
 function keywordRegex(keyword) {
-  const chars = [...squash(keyword)].map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  return chars.length ? new RegExp(chars.join("\\s*"), "gi") : null;
+  const pattern = (word) => [...squash(word)].map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s*");
+  let words = String(keyword ?? "").split(/\s+/).filter((w) => [...w].length >= 2); // same rule as search_terms in db.py
+  if (words.length < 2) words = [];
+  const parts = [...new Set([pattern(keyword), ...words.map(pattern)])].filter(Boolean);
+  parts.sort((a, b) => b.length - a.length);
+  return parts.length ? new RegExp(parts.join("|"), "gi") : null;
 }
 
 function highlight(text, keyword) {
@@ -265,6 +270,24 @@ audio { width: 100%; }
 .line.focus { outline: 2px solid var(--cn-mark); outline-offset: -2px; }
 .line.failed .txt { opacity: .6; font-style: italic; }
 .line.fixed .txt { text-decoration: underline dotted rgba(var(--cn-rgb), .55); text-underline-offset: 4px; }
+.star { color: #f5b301; flex: none; }
+button.icon.on { color: #f5b301; }
+.chip.who { display: inline-flex; align-items: center; gap: 4px; }
+.sum { padding: 10px 14px 0; line-height: 1.6; }
+.sum .label { font-size: 12px; color: var(--cn-text2); margin-bottom: 2px; }
+.sum ul { margin: 2px 0 0; padding-left: 20px; }
+.memo { padding: 8px 14px 0; }
+.memo textarea { width: 100%; min-height: 34px; resize: vertical; font: inherit; color: var(--cn-text); background: transparent;
+  border: 1px solid var(--cn-divider); border-radius: 8px; padding: 6px 8px; }
+.memo textarea:focus { outline: 0; border-color: var(--cn-primary); }
+.menu.wide { width: 360px; max-width: calc(100vw - 16px); max-height: 70vh; overflow-y: auto; }
+.gl-form { display: flex; gap: 6px; align-items: center; margin-bottom: 8px; }
+.gl-form input { flex: 1; min-width: 0; font: inherit; color: var(--cn-text); background: transparent; border: 1px solid var(--cn-divider);
+  border-radius: 8px; padding: 6px 8px; }
+.gl-row { display: flex; align-items: center; gap: 6px; padding: 4px 0; border-top: 1px solid var(--cn-divider); }
+.gl-row span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.gl-row button.icon { width: 30px; height: 30px; }
+.gl-msg { font-size: 12px; color: var(--cn-text2); min-height: 16px; margin-bottom: 4px; }
 .placeholder { display: flex; align-items: center; justify-content: center; height: 100%; color: var(--cn-text2); text-align: center; padding: 24px; line-height: 1.6; }
 `;
 
@@ -280,6 +303,9 @@ class HaCallNotePanel extends HTMLElement {
     this._kind = "";
     this._from = "";
     this._to = "";
+    this._who = ""; // only this person's recordings
+    this._starred = false;
+    this._people = null; // list of people while the "상대별" view is open
     this._recordings = [];
     this._hasMore = false;
     this._hits = null;
@@ -344,9 +370,11 @@ class HaCallNotePanel extends HTMLElement {
       <style>${STYLE}</style>
       <div class="app" id="app">
         <header><span id="menu"></span><h1>통화 노트</h1><span class="stats" id="stats"></span>
+          <button class="icon" id="glossBtn" title="자주 틀리는 단어 사전"><ha-icon icon="mdi:book-edit-outline"></ha-icon></button>
           <button class="icon" id="themeBtn" title="테마"><ha-icon icon="mdi:palette-outline"></ha-icon></button>
           <button class="icon" id="refresh" title="새로 고침"><ha-icon icon="mdi:refresh"></ha-icon></button>
           <div class="menu" id="themeMenu" hidden></div>
+          <div class="menu wide" id="glossMenu" hidden></div>
         </header>
         <div class="toolbar">
           <div class="search">
@@ -363,6 +391,10 @@ class HaCallNotePanel extends HTMLElement {
             <button class="chip" data-kind="call">통화</button>
             <button class="chip" data-kind="voice">음성 메모</button>
             <button class="chip" data-kind="other">기타</button>
+            <span class="sep"></span>
+            <button class="chip" id="starChip" data-star="1" title="별표한 녹음만">★ 별표</button>
+            <button class="chip" id="peopleChip" data-people="1" title="상대별로 모아 보기">상대별</button>
+            <button class="chip who on" id="whoChip" data-clearwho="1" title="이 상대만 보는 중. 누르면 해제" hidden></button>
             <span class="sep"></span>
             <button class="chip on" data-preset="all">모든 날짜</button>
             <button class="chip" data-preset="today">오늘</button>
@@ -424,6 +456,15 @@ class HaCallNotePanel extends HTMLElement {
       if (chip.dataset.kind !== undefined) {
         this._kind = chip.dataset.kind;
         this._$("kinds").querySelectorAll("[data-kind]").forEach((c) => c.classList.toggle("on", c === chip));
+      } else if (chip.dataset.star) {
+        this._starred = !this._starred;
+        chip.classList.toggle("on", this._starred);
+      } else if (chip.dataset.people) {
+        this._setPeopleView(!this._people);
+        return;
+      } else if (chip.dataset.clearwho) {
+        this._setWho("");
+        return;
       } else if (chip.dataset.preset) {
         [this._from, this._to] = datePreset(chip.dataset.preset);
         this._$("from").value = this._from;
@@ -459,8 +500,25 @@ class HaCallNotePanel extends HTMLElement {
       this._applyTheme();
       this._renderThemeMenu();
     });
+    this._$("glossBtn").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this._$("themeMenu").hidden = true;
+      const menu = this._$("glossMenu");
+      menu.hidden = !menu.hidden;
+      if (!menu.hidden) this._renderGlossary();
+    });
+    this._$("glossMenu").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const b = ev.target.closest("button");
+      if (b?.id === "glAdd") this._glossarySave();
+      else if (b?.dataset.del !== undefined) this._glossaryDelete(this._glossary[Number(b.dataset.del)]?.wrong);
+    });
+    this._$("glossMenu").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && ev.target.tagName === "INPUT") this._glossarySave();
+    });
     this.shadowRoot.addEventListener("click", () => {
       this._$("themeMenu").hidden = true;
+      this._$("glossMenu").hidden = true;
     });
     this._$("list").addEventListener("click", (ev) => this._onListClick(ev));
     this._applyLayout();
@@ -472,7 +530,7 @@ class HaCallNotePanel extends HTMLElement {
 
   _setPlaceholder() {
     this._$("q").placeholder =
-      this._mode === "text" ? "대본에서 찾을 말 (예: 냉장고, 계약금)" : "파일 이름·상대 이름·제목으로 찾기";
+      this._mode === "text" ? "대본에서 찾을 말 (예: 냉장고, 보일러 수리)" : "파일 이름·상대 이름·제목·요약·메모로 찾기";
   }
 
   _markPreset(name) {
@@ -484,6 +542,7 @@ class HaCallNotePanel extends HTMLElement {
   }
 
   _toggleThemeMenu() {
+    this._$("glossMenu").hidden = true;
     const menu = this._$("themeMenu");
     menu.hidden = !menu.hidden;
     if (!menu.hidden) this._renderThemeMenu();
@@ -530,7 +589,148 @@ class HaCallNotePanel extends HTMLElement {
     if (this._kind) f.kind = this._kind;
     if (this._from) f.date_from = this._from;
     if (this._to) f.date_to = this._to;
+    if (this._who) f.who = this._who;
+    if (this._starred) f.starred = true;
     return f;
+  }
+
+  // ---- people ---------------------------------------------------------
+
+  _setWho(name) {
+    this._who = name;
+    const chip = this._$("whoChip");
+    chip.hidden = !name;
+    chip.textContent = name ? `${name} ✕` : "";
+    this._setPeopleView(false);
+  }
+
+  _setPeopleView(on) {
+    this._people = on ? [] : null;
+    this._$("peopleChip").classList.toggle("on", on);
+    this._run();
+  }
+
+  async _loadPeople() {
+    const token = ++this._loadToken;
+    this._hits = null;
+    this._$("list").innerHTML = `<div class="empty">불러오는 중…</div>`;
+    try {
+      const res = await this._ws({ type: `${DOMAIN}/people` });
+      if (token !== this._loadToken || !this._people) return;
+      this._people = res.people;
+      this._renderPeople();
+    } catch (err) {
+      if (token === this._loadToken) this._$("list").innerHTML = `<div class="empty err">목록을 불러오지 못했어요: ${esc(err.message || err)}</div>`;
+    }
+  }
+
+  _renderPeople() {
+    const people = this._people || [];
+    this._$("note").textContent = people.length ? `상대 ${people.length.toLocaleString()}명` : "";
+    if (!people.length) {
+      this._$("list").innerHTML = `<div class="empty">파일 이름에서 상대를 알 수 있는 녹음이 아직 없어요.</div>`;
+      return;
+    }
+    const rows = people
+      .map(
+        (p, i) => `<button class="rec" data-person="${i}">
+          <div class="top"><span class="name">${esc(p.who)}</span><span class="badge">${p.count.toLocaleString()}번</span></div>
+          <div class="meta">최근 ${fmtDate(p.last_at)}${p.total_s ? ` · 모두 ${fmtDuration(p.total_s)}` : ""}</div>
+        </button>`,
+      )
+      .join("");
+    this._$("list").innerHTML = `<div class="card">${rows}</div>`;
+  }
+
+  // ---- word list ------------------------------------------------------
+
+  async _renderGlossary(message = "") {
+    const menu = this._$("glossMenu");
+    try {
+      this._glossary = (await this._ws({ type: `${DOMAIN}/glossary_list` })).entries;
+    } catch (err) {
+      menu.innerHTML = `<div class="err">사전을 불러오지 못했어요: ${esc(err.message || err)}</div>`;
+      return;
+    }
+    const rows = this._glossary
+      .map(
+        (e, i) => `<div class="gl-row"><span>${esc(e.wrong)} → <b>${esc(e.right)}</b></span>
+          <button class="icon" data-del="${i}" title="지우기"><ha-icon icon="mdi:close"></ha-icon></button></div>`,
+      )
+      .join("");
+    menu.innerHTML = `<h3>자주 틀리는 단어 사전</h3>
+      <div class="gl-form"><input id="glWrong" placeholder="잘못 적힌 말" maxlength="100"><span>→</span><input id="glRight" placeholder="바른 말" maxlength="100">
+        <button class="chip" id="glAdd">추가</button></div>
+      <div class="gl-msg" id="glMsg">${esc(message)}</div>
+      ${rows || `<div class="gl-msg">아직 등록한 단어가 없어요. 받아쓰기가 늘 똑같이 틀리는 말을 넣어 두면 대본에서 바로 고쳐 보여 줘요. 원문은 그대로 남아요.</div>`}`;
+  }
+
+  async _glossarySave() {
+    const wrong = this._$("glWrong").value.trim();
+    const right = this._$("glRight").value.trim();
+    if (!wrong || !right) return;
+    try {
+      const res = await this._ws({ type: `${DOMAIN}/glossary_set`, wrong, right });
+      await this._renderGlossary(`${res.changed_lines.toLocaleString()}줄에 적용했어요.`);
+      this._afterGlossary();
+    } catch (_err) {
+      this._$("glMsg").textContent = "잘못 적힌 말은 두 글자 이상이고, 바른 말과 달라야 해요.";
+    }
+  }
+
+  async _glossaryDelete(wrong) {
+    if (!wrong) return;
+    try {
+      const res = await this._ws({ type: `${DOMAIN}/glossary_delete`, wrong });
+      await this._renderGlossary(`지웠어요. ${res.changed_lines.toLocaleString()}줄을 되돌렸어요.`);
+      this._afterGlossary();
+    } catch (err) {
+      this._$("glMsg").textContent = `지우지 못했어요: ${err.message || err}`;
+    }
+  }
+
+  _afterGlossary() {
+    if (this._hits) this._search();
+    if (this._detail?.segments) {
+      const d = this._detail;
+      const time = this._$("audio")?.currentTime || 0;
+      this._detail = null;
+      this._openDetail(d.rec.id, time > 0 ? time + LEAD_IN : null, d.focusIdx, d.keyword);
+    }
+  }
+
+  // ---- star and memo --------------------------------------------------
+
+  async _toggleStar() {
+    const rec = this._detail?.rec;
+    if (!rec) return;
+    const starred = !rec.starred;
+    try {
+      await this._ws({ type: `${DOMAIN}/set_mark`, recording_id: rec.id, starred });
+    } catch (_err) {
+      return;
+    }
+    rec.starred = starred ? 1 : null;
+    for (const r of this._recordings) if (r.id === rec.id) r.starred = rec.starred;
+    for (const h of this._hits || []) if (h.recording_id === rec.id) h.starred = rec.starred;
+    const btn = this._$("starBtn");
+    if (btn) {
+      btn.classList.toggle("on", starred);
+      btn.innerHTML = `<ha-icon icon="mdi:${starred ? "star" : "star-outline"}"></ha-icon>`;
+    }
+    if (!this._people) this._renderList();
+  }
+
+  async _saveMemo(text) {
+    const rec = this._detail?.rec;
+    if (!rec || (rec.note || "") === text.trim()) return;
+    try {
+      await this._ws({ type: `${DOMAIN}/set_mark`, recording_id: rec.id, note: text });
+      rec.note = text.trim() || null;
+      for (const r of this._recordings) if (r.id === rec.id) r.note = rec.note;
+    } catch (_err) {
+      /* the text stays in the box; leaving it again retries */
+    }
   }
 
   _submit() {
@@ -540,7 +740,8 @@ class HaCallNotePanel extends HTMLElement {
   }
 
   _run() {
-    if (this._mode === "text" && squash(this._query)) this._search();
+    if (this._people) this._loadPeople();
+    else if (this._mode === "text" && squash(this._query)) this._search();
     else this._loadList(true);
   }
 
@@ -580,14 +781,16 @@ class HaCallNotePanel extends HTMLElement {
 
   _recHead(rec, extra = "") {
     const title = rec.title ? `<div class="title">${esc(rec.title)}</div>` : "";
-    return `<div class="top"><span class="name">${esc(who(rec))}</span>${extra}</div>${title}`;
+    const star = rec.starred ? `<span class="star" title="별표">★</span>` : "";
+    return `<div class="top">${star}<span class="name">${esc(who(rec))}</span>${extra}</div>${title}`;
   }
 
   _renderList() {
+    if (this._people) return; // the people view owns the list pane
     const listEl = this._$("list");
     const note = this._$("note");
     const selId = this._detail?.rec.id;
-    const filtered = this._kind || this._from || this._to;
+    const filtered = this._kind || this._from || this._to || this._who || this._starred;
 
     if (this._hits) {
       const groups = new Map();
@@ -598,7 +801,7 @@ class HaCallNotePanel extends HTMLElement {
       const capped = this._hits.length >= SEARCH_LIMIT ? " (최근 것부터 일부만)" : "";
       note.textContent = `${groups.size.toLocaleString()}개 녹음 · ${this._hits.length.toLocaleString()}곳${capped}`;
       if (!this._hits.length) {
-        listEl.innerHTML = `<div class="empty">“${esc(this._query)}”이(가) 나온 곳이 없어요.<br>띄어쓰기는 무시하고 찾아요. 아직 변환되지 않은 녹음은 검색되지 않아요.${filtered ? "<br>종류·날짜 조건도 확인해 보세요." : ""}</div>`;
+        listEl.innerHTML = `<div class="empty">“${esc(this._query)}”이(가) 나온 곳이 없어요.<br>띄어쓰기는 무시하고 찾아요. 여러 단어를 띄어 쓰면 모두 나온 녹음만 찾아요.<br>아직 변환되지 않은 녹음은 검색되지 않아요.${filtered ? "<br>종류·날짜·상대·별표 조건도 확인해 보세요." : ""}</div>`;
         return;
       }
       listEl.innerHTML = [...groups.values()]
@@ -636,6 +839,7 @@ class HaCallNotePanel extends HTMLElement {
         (r) => `<button class="rec${r.id === selId ? " sel" : ""}" data-rec="${r.id}">
           ${this._recHead(r, statusBadge(r))}
           <div class="meta">${esc(KIND_LABEL[r.kind] || "")} · ${fmtDate(r.started_at)}${r.duration ? ` · ${fmtDuration(r.duration)}` : ""}</div>
+          ${r.note ? `<div class="meta">메모: ${esc(r.note.length > 60 ? r.note.slice(0, 60) + "…" : r.note)}</div>` : ""}
         </button>`,
       )
       .join("");
@@ -645,6 +849,11 @@ class HaCallNotePanel extends HTMLElement {
   _onListClick(ev) {
     if (ev.target.closest("#more")) {
       this._loadList(false);
+      return;
+    }
+    const person = ev.target.closest("[data-person]");
+    if (person && this._people) {
+      this._setWho(this._people[Number(person.dataset.person)]?.who || "");
       return;
     }
     const el = ev.target.closest("[data-rec]");
@@ -723,8 +932,12 @@ class HaCallNotePanel extends HTMLElement {
             ${rec.title ? `<div class="title">${esc(rec.title)}</div>` : ""}
             <div class="meta">${esc(KIND_LABEL[rec.kind] || "")} · ${fmtDate(rec.started_at)}${rec.duration ? ` · ${fmtDuration(rec.duration)}` : ""} ${refined}</div>
             <div class="meta" title="파일 이름">${esc(rec.name || "")}</div></div>
+          <button class="icon${rec.starred ? " on" : ""}" id="starBtn" title="별표"><ha-icon icon="mdi:${rec.starred ? "star" : "star-outline"}"></ha-icon></button>
         </div>
         ${unfinished}
+        ${rec.summary ? `<div class="sum"><div class="label">요약</div>${esc(rec.summary).replace(/\n/g, "<br>")}</div>` : ""}
+        ${(rec.todos || []).length ? `<div class="sum"><div class="label">할 일</div><ul>${rec.todos.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></div>` : ""}
+        <div class="memo"><textarea id="memo" rows="1" maxlength="2000" placeholder="내 메모 (칸을 벗어나면 저장돼요)">${esc(rec.note || "")}</textarea></div>
         <div class="player">
           <audio id="audio" controls preload="metadata"></audio>
           <div class="controls">
@@ -762,6 +975,8 @@ class HaCallNotePanel extends HTMLElement {
     audio.src = audioUrl;
 
     detailEl.querySelector("#back").addEventListener("click", () => this._closeDetail());
+    detailEl.querySelector("#starBtn").addEventListener("click", () => this._toggleStar());
+    detailEl.querySelector("#memo").addEventListener("change", (ev) => this._saveMemo(ev.target.value));
     detailEl.querySelector(".controls").addEventListener("click", (ev) => {
       const b = ev.target.closest("button");
       if (!b) return;

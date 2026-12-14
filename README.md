@@ -25,10 +25,14 @@
   - 한 녹음 안에서 검색어가 나온 곳을 ▲▼로 옮겨 다니고, −10초·+10초·배속(1~2×) 버튼이 있습니다.
   - 녹음 목록을 통화·음성 메모·기타로 걸러 보고, 변환 상태(대기·변환 중·오류)를 확인할 수 있습니다.
   - **날짜로 찾기**: 오늘·최근 7일·이번 달·올해 버튼, 또는 시작~끝 날짜를 직접 고릅니다. 내용 검색과 함께 쓸 수 있습니다.
-  - **이름으로 찾기**: 검색창의 "이름"을 고르면 파일 이름·상대 이름·한 줄 제목에서 찾습니다 (전화번호 일부도 됩니다).
+  - **이름으로 찾기**: 검색창의 "이름"을 고르면 파일 이름·상대 이름·한 줄 제목·요약·내 메모에서 찾습니다 (전화번호 일부도 됩니다).
+  - **여러 단어로 찾기**: "보일러 수리"처럼 띄어 쓰면 두 말이 모두 나온 녹음만 찾고, 각 말이 나온 곳을 보여 줍니다.
+  - **상대별 모아 보기**: "상대별"을 누르면 누구와 몇 번, 언제 마지막으로, 모두 얼마나 통화했는지 보이고, 한 명을 누르면 그 사람 녹음만 봅니다.
+  - **별표와 메모**: 중요한 녹음에 별표를 붙여 따로 모아 보고, 녹음마다 내 메모를 적어 둘 수 있습니다.
+  - **자주 틀리는 단어 사전**: 받아쓰기가 늘 똑같이 틀리는 말(예: 직비 → 지그비)을 등록하면 대본에서 바로 고쳐 보여 주고, 바른 말로도 검색됩니다. 원문은 그대로 남고, 사전에서 지우면 되돌아갑니다.
   - **테마**: HA 테마를 따르거나 라이트·다크·종이·숲·밤하늘·고대비 중에 고를 수 있고, 글자 크기도 4단계로 바꿉니다. 고른 값은 그 브라우저에 기억됩니다.
 - **Claude로 다듬기 (선택)**
-  - 녹음마다 **한 줄 제목**(무슨 일로 한 통화인지)을 붙이고, 받아쓰기 오류를 고친 **교정본**을 따로 저장합니다. 원문은 그대로 남고, 패널에서 "원문 보기"로 비교할 수 있습니다.
+  - 녹음마다 **한 줄 제목**(무슨 일로 한 통화인지), **2~3문장 요약**, 통화에서 약속된 **할 일**을 붙이고, 받아쓰기 오류를 고친 **교정본**을 따로 저장합니다. 설정에서 할 일 목록(`todo` 엔티티)을 골라 두면 할 일이 그 목록에도 들어갑니다. 원문은 그대로 남고, 패널에서 "원문 보기"로 비교할 수 있습니다.
   - Claude API 키를 쓰지 않습니다. 내 PC의 Claude Code 세션이 [스킬 문서](claude/SKILL.md)대로 대본을 읽고 다듬습니다 (세션 사용량으로 동작). 자세한 내용은 아래 "Claude로 다듬기"를 보세요.
 - **처리 방식**
   - 감시 폴더를 주기적으로 확인하고, 동기화가 끝난(크기가 더 안 바뀌는) 파일만 등록합니다.
@@ -159,6 +163,8 @@ LLM에게 받아쓰기를 고치게 하면 들리지 않은 말을 지어내는 
 - Search by date range (today, 7 days, month, year or custom) and by file name / other party / title. Six panel themes plus "follow HA", and four text sizes.
 - Optional Claude Code step (no API key: it runs in your own Claude Code session, see `claude/SKILL.md`): a one-line title per recording and a corrected transcript in three passes (read for context, draft fixes, verify each fix against the raw text and revert unsupported ones). Raw text is kept and searchable; the panel can show either.
 - Sensors (queue, transcribed, progress, last recording), actions (`rescan`, `retranscribe`, `retry_errors`) and the `ha_call_note_transcribed` event.
+- Search with several words, a per-person view, stars and memos, and a word list that fixes words the STT engine keeps getting wrong (raw text is kept).
+- The optional Claude step also writes a short summary and to-dos, which can go to a `todo` entity.
 - Pieces the STT engine fails on are marked, shown in the panel, and retried when the queue is empty. Cuts fall on a short breath when no longer pause is near, so words are rarely split.
 - File names follow Samsung's defaults (`통화 <name>_YYMMDD_HHMMSS.m4a` for calls, `음성 YYMMDD_HHMMSS.m4a` for voice notes); anything else is listed as "other" with the file time.
 

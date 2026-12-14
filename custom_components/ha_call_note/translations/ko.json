@@ -11,7 +11,8 @@
           "scan_interval": "폴더 확인 간격",
           "active_start": "처리 시작 시각 (시)",
           "active_end": "처리 종료 시각 (시)",
-          "db_dir": "대본 DB 저장 폴더"
+          "db_dir": "대본 DB 저장 폴더",
+          "todo_entity": "할 일을 넣을 목록 (선택)"
         },
         "data_description": {
           "stt_entity": "Whisper 앱 같은 로컬 엔진을 고르세요. 클라우드 엔진을 고르면 녹음이 집 밖으로 전송됩니다.",
@@ -40,7 +41,8 @@
           "scan_interval": "폴더 확인 간격",
           "active_start": "처리 시작 시각 (시)",
           "active_end": "처리 종료 시각 (시)",
-          "db_dir": "대본 DB 저장 폴더"
+          "db_dir": "대본 DB 저장 폴더",
+          "todo_entity": "할 일을 넣을 목록 (선택)"
         }
       }
     },
@@ -51,10 +53,18 @@
   },
   "entity": {
     "sensor": {
-      "queue": { "name": "처리 대기" },
-      "done": { "name": "변환 완료" },
-      "progress": { "name": "진행률" },
-      "last_recording": { "name": "마지막 녹음" }
+      "queue": {
+        "name": "처리 대기"
+      },
+      "done": {
+        "name": "변환 완료"
+      },
+      "progress": {
+        "name": "진행률"
+      },
+      "last_recording": {
+        "name": "마지막 녹음"
+      }
     }
   },
   "services": {
@@ -66,7 +76,10 @@
       "name": "다시 변환",
       "description": "녹음의 대본을 지우고 처음부터 다시 변환합니다.",
       "fields": {
-        "recording_id": { "name": "녹음 ID", "description": "패널이나 센서 속성에 표시되는 ID" }
+        "recording_id": {
+          "name": "녹음 ID",
+          "description": "패널이나 센서 속성에 표시되는 ID"
+        }
       }
     },
     "retry_errors": {
@@ -75,7 +88,11 @@
     }
   },
   "exceptions": {
-    "not_loaded": { "message": "통화 노트가 설정되어 있지 않습니다." },
-    "unknown_recording": { "message": "해당 ID의 녹음이 없습니다." }
+    "not_loaded": {
+      "message": "통화 노트가 설정되어 있지 않습니다."
+    },
+    "unknown_recording": {
+      "message": "해당 ID의 녹음이 없습니다."
+    }
   }
 }

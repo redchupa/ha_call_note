@@ -12,7 +12,8 @@ The token is never printed.
 
   python call_note_refine.py queue [--limit 10]
   python call_note_refine.py source 123            -> writes a transcript file, prints its path
-  python call_note_refine.py push 123 answer.json  -> stores title + corrections, deletes both files
+  python call_note_refine.py push 123 answer.json  -> stores title, summary, to-dos and corrections,
+                                                      deletes both files
   python call_note_refine.py clear 123             -> forget title + corrections (raw text stays)
 """
 
@@ -32,6 +33,9 @@ import aiohttp
 DOMAIN = "ha_call_note"
 WORK_DIR = Path(tempfile.gettempdir()) / "call_note_refine"
 MAX_TITLE = 120
+MAX_SUMMARY = 600
+MAX_TODOS = 10
+MAX_TODO = 200
 
 
 def load_env(path: str) -> dict[str, str]:
@@ -123,6 +127,11 @@ async def cmd_source(ha: HomeAssistant, args: argparse.Namespace) -> None:
         f" | length {clock(rec.get('duration') or 0)} | other party {rec.get('who') or '-'}",
         "# idx<TAB>time<TAB>raw STT text",
     ]
+    glossary = (await ha.call("glossary_list"))["entries"]
+    if glossary:
+        # Words the owner already told Call Note about: they are fixed without a "fixes" entry.
+        pairs = ", ".join(f"{e['wrong']} -> {e['right']}" for e in glossary)
+        lines.insert(1, f"# word list (already applied in the panel): {pairs}")
     chars = 0
     for seg in segments:
         text = " ".join((seg.get("text") or "").split())
@@ -148,6 +157,13 @@ def read_answer(path: Path) -> dict[str, Any]:
     answer: dict[str, Any] = {"title": title[:MAX_TITLE], "fixes": fixes}
     if "passes" in data:
         answer["passes"] = int(data["passes"])
+    summary = str(data.get("summary") or "").strip()
+    if summary:
+        answer["summary"] = summary[:MAX_SUMMARY]
+    todos = [" ".join(str(t).split())[:MAX_TODO] for t in data.get("todos") or []]
+    todos = [t for t in todos if t][:MAX_TODOS]
+    if todos:
+        answer["todos"] = todos
     return answer
 
 
@@ -155,7 +171,11 @@ async def cmd_push(ha: HomeAssistant, args: argparse.Namespace) -> None:
     path = Path(args.answer)
     answer = read_answer(path)
     res = await ha.call("set_refined", recording_id=args.id, **answer)
-    print(f"stored: title + {res['corrected_segments']} corrected lines")
+    print(
+        f"stored: title + {res['corrected_segments']} corrected lines"
+        f" + summary {'yes' if answer.get('summary') else 'no'}"
+        f" + {len(answer.get('todos', []))} to-dos ({res.get('todos_added', 0)} sent to the to-do list)"
+    )
     if not args.keep:
         # Transcripts are private: do not leave copies lying around on this PC.
         path.unlink(missing_ok=True)

@@ -11,7 +11,8 @@
           "scan_interval": "Scan interval",
           "active_start": "Work from (hour)",
           "active_end": "Work until (hour)",
-          "db_dir": "Transcript database folder"
+          "db_dir": "Transcript database folder",
+          "todo_entity": "To-do list for things to do (optional)"
         },
         "data_description": {
           "stt_entity": "Pick a local engine such as the Whisper app. A cloud engine would send your recordings outside your home.",
@@ -40,7 +41,8 @@
           "scan_interval": "Scan interval",
           "active_start": "Work from (hour)",
           "active_end": "Work until (hour)",
-          "db_dir": "Transcript database folder"
+          "db_dir": "Transcript database folder",
+          "todo_entity": "To-do list for things to do (optional)"
         }
       }
     },
@@ -51,10 +53,18 @@
   },
   "entity": {
     "sensor": {
-      "queue": { "name": "Queue" },
-      "done": { "name": "Transcribed" },
-      "progress": { "name": "Progress" },
-      "last_recording": { "name": "Last recording" }
+      "queue": {
+        "name": "Queue"
+      },
+      "done": {
+        "name": "Transcribed"
+      },
+      "progress": {
+        "name": "Progress"
+      },
+      "last_recording": {
+        "name": "Last recording"
+      }
     }
   },
   "services": {
@@ -66,7 +76,10 @@
       "name": "Transcribe again",
       "description": "Delete the transcript of a recording and transcribe it again.",
       "fields": {
-        "recording_id": { "name": "Recording ID", "description": "ID shown in the panel or in sensor attributes." }
+        "recording_id": {
+          "name": "Recording ID",
+          "description": "ID shown in the panel or in sensor attributes."
+        }
       }
     },
     "retry_errors": {
@@ -75,7 +88,11 @@
     }
   },
   "exceptions": {
-    "not_loaded": { "message": "Call Note is not set up." },
-    "unknown_recording": { "message": "There is no recording with that ID." }
+    "not_loaded": {
+      "message": "Call Note is not set up."
+    },
+    "unknown_recording": {
+      "message": "There is no recording with that ID."
+    }
   }
 }

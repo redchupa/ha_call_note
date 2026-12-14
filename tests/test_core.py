@@ -385,6 +385,96 @@ def test_upgrade_marks_old_empty_lines_for_one_retry(tmp_path):
     store.close()
 
 
+def test_word_list_fixes_lines_and_leaves_refined_ones(store):
+    a = _done(store, "/m/a.m4a", "call", None, datetime(2026, 1, 1), ["직비 허브를 샀어요", "안녕하세요"])
+    b = _done(store, "/m/b.m4a", "call", None, datetime(2026, 1, 2), ["직비 센서"])
+    store.set_refined(b, "제목", [(0, "지그비 센서요")])  # corrected by the refine step
+
+    assert store.glossary_set("직", "지") is None  # one letter: refused
+    assert store.glossary_set("직비", "직비") is None
+    assert store.glossary_set(" 직비 ", "지그비") == 1  # only the unrefined line
+    assert store.glossary_list() == [{"wrong": "직비", "right": "지그비"}]
+    seg = store.transcript(a)[0]
+    assert (seg["text"], seg["text_fixed"]) == ("직비 허브를 샀어요", "지그비 허브를 샀어요")
+    assert store.transcript(b)[0]["text_fixed"] == "지그비 센서요"
+    assert {h["recording_id"] for h in store.search("지그비")} == {a, b}
+
+    # New lines get the word list right away.
+    c = _done(store, "/m/c.m4a", "call", None, datetime(2026, 1, 3), ["직비가 끊겨요"])
+    assert store.transcript(c)[0]["text_fixed"] == "지그비가 끊겨요"
+
+    # Changing and deleting an entry redoes the lines; refine-step text stays.
+    assert store.glossary_set("직비", "Zigbee") == 2
+    assert store.transcript(a)[0]["text_fixed"] == "Zigbee 허브를 샀어요"
+    assert store.glossary_delete("없는말") is None
+    assert store.glossary_delete("직비") == 2
+    assert store.transcript(a)[0]["text_fixed"] is None
+    assert store.transcript(b)[0]["text_fixed"] == "지그비 센서요"
+
+
+def test_word_list_comes_back_when_refine_is_cleared(store):
+    rid = _done(store, "/m/a.m4a", "call", None, datetime(2026, 1, 1), ["직비 연결", "메터 기기"])
+    store.glossary_set("직비", "지그비")
+    store.set_refined(rid, "제목", [(0, "지그비 연결이요"), (1, "매터 기기")])
+    store.set_refined(rid, "제목", [(0, "직비 연결")])  # withdrawn -> word list again
+    assert store.transcript(rid)[0]["text_fixed"] == "지그비 연결"
+    store.clear_refined(rid)
+    assert [s["text_fixed"] for s in store.transcript(rid)] == ["지그비 연결", None]
+
+
+def test_search_with_several_words(store):
+    a = _done(store, "/m/a.m4a", "call", None, datetime(2026, 1, 1), ["보일러가 고장", "내일 수리 기사 방문"])
+    _done(store, "/m/b.m4a", "call", None, datetime(2026, 1, 2), ["보일러 점검만 했어요"])
+    c = _done(store, "/m/c.m4a", "call", None, datetime(2026, 1, 3), ["보일러 수 리 끝"])
+
+    hits = store.search("보일러 수리")
+    assert {h["recording_id"] for h in hits} == {a, c}  # b has no '수리'
+    assert sorted(h["idx"] for h in hits if h["recording_id"] == a) == [0, 1]
+    # A one-letter word is not searched alone: this is still the phrase '냉장고'.
+    assert db_mod.search_terms("냉장 고") == []
+    assert store.search("냉장 고") == []
+    assert len(store.search("보일러")) == 3
+
+
+def test_people_star_memo_and_filters(store):
+    a = _done(store, "/m/a.m4a", "call", "홍길동", datetime(2026, 1, 1), ["가"])
+    b = _done(store, "/m/b.m4a", "call", "홍길동", datetime(2026, 1, 5), ["나"])
+    c = _done(store, "/m/c.m4a", "call", "김철수", datetime(2026, 1, 3), ["가"])
+    _done(store, "/m/d.m4a", "voice", None, datetime(2026, 1, 4), ["가"])
+
+    people = store.people()
+    assert [(p["who"], p["count"]) for p in people] == [("홍길동", 2), ("김철수", 1)]
+    assert people[0]["last_at"].startswith("2026-01-05") and people[0]["total_s"] == 60.0
+
+    assert [r["id"] for r in store.list_recordings(who="홍길동")] == [b, a]
+    assert {h["recording_id"] for h in store.search("가", who="홍길동")} == {a}
+
+    assert store.set_mark(c, starred=True, note="  계약서 확인 ")
+    assert not store.set_mark(9999, starred=True)
+    assert [r["id"] for r in store.list_recordings(starred=True)] == [c]
+    assert {h["recording_id"] for h in store.search("가", starred=True)} == {c}
+    assert [r["id"] for r in store.list_recordings(name="계약서")] == [c]
+    rec = store.get_recording(c)
+    assert (rec["starred"], rec["note"]) == (1, "계약서 확인")
+    store.set_mark(c, starred=False)  # the memo is left alone
+    rec = store.get_recording(c)
+    assert (rec["starred"], rec["note"]) == (None, "계약서 확인")
+
+
+def test_summary_and_todos(store):
+    rid = _done(store, "/m/a.m4a", "call", None, datetime(2026, 1, 1), ["가"])
+    assert store.get_recording(rid)["todos"] == []
+    store.set_refined(rid, "제목", [], 3, " 세탁기 AS를 접수했다. ", ["목요일 기사 방문", "  ", "x" * 500])
+    rec = store.get_recording(rid)
+    assert rec["summary"] == "세탁기 AS를 접수했다."
+    assert rec["todos"] == ["목요일 기사 방문", "x" * db_mod.MAX_TODO]
+    assert [r["id"] for r in store.list_recordings(name="세탁기")] == [rid]
+    store.set_mark(rid, starred=True)
+    store.clear_refined(rid)
+    rec = store.get_recording(rid)
+    assert (rec["summary"], rec["todos"], rec["starred"]) == (None, [], 1)
+
+
 # ---- scanner --------------------------------------------------------------
 
 

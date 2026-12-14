@@ -45,6 +45,10 @@ CREATE TABLE IF NOT EXISTS segments (
     text_nospace TEXT NOT NULL,
     PRIMARY KEY (recording_id, idx)
 );
+CREATE TABLE IF NOT EXISTS glossary (
+    wrong TEXT PRIMARY KEY,
+    right TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_recordings_status ON recordings(status);
 CREATE INDEX IF NOT EXISTS idx_recordings_started ON recordings(started_at);
 """
@@ -55,16 +59,28 @@ _ADDED_COLUMNS = {
         "title": "TEXT",  # one-line summary written by the refine step
         "refined_at": "TEXT",
         "refine_passes": "INTEGER",
+        "summary": "TEXT",  # a few lines written by the refine step
+        "todos": "TEXT",  # JSON list of things to do that came up in the recording
+        "starred": "INTEGER",
+        "note": "TEXT",  # the owner's own memo
     },
     "segments": {
         "text_fixed": "TEXT",  # corrected text; NULL when the raw text was kept
         "fixed_nospace": "TEXT",
         # How many times the STT engine failed on this piece; 0 or NULL once it worked.
         "failed": "INTEGER",
+        # Who wrote text_fixed: 'glossary' (word list, redone when the list changes)
+        # or 'claude' (refine step, never touched by the word list).
+        "fixed_by": "TEXT",
     },
 }
 
 MAX_TITLE = 120
+MAX_SUMMARY = 600
+MAX_TODOS = 10
+MAX_TODO = 200
+MAX_NOTE = 2000
+MIN_GLOSSARY_WORD = 2  # a one-letter entry would rewrite half of every transcript
 # A failed piece is tried again this many times in all before it is left alone.
 MAX_SEGMENT_TRIES = 3
 
@@ -74,6 +90,19 @@ _SPACES = re.compile(r"\s+")
 def squash(text: str) -> str:
     """Drop all whitespace so '냉장 고' and '냉장고' match each other."""
     return _SPACES.sub("", text)
+
+
+def search_terms(keyword: str) -> list[str]:
+    """'보일러  수리' -> ['보일러', '수리'] (no duplicates).
+
+    One-letter words are not searched on their own: '냉장 고' stays the phrase
+    '냉장고', otherwise '고' would match nearly every line.
+    """
+    terms: list[str] = []
+    for word in keyword.split():
+        if len(word) >= 2 and word not in terms:
+            terms.append(word)
+    return terms if len(terms) >= 2 else []
 
 
 def _like_escape(text: str) -> str:
@@ -93,6 +122,8 @@ class NoteDB:
         self._conn.executescript(_SCHEMA)
         self._migrate()
         self._conn.commit()
+        self._glossary: list[tuple[str, str]] = []
+        self._load_glossary()
 
     def _migrate(self) -> None:
         for table, columns in _ADDED_COLUMNS.items():
@@ -105,6 +136,91 @@ class NoteDB:
                         # same as real silence. Try every empty line once more: silence
                         # comes back empty again and is then marked as fine.
                         self._conn.execute("UPDATE segments SET failed = 1 WHERE text = ''")
+                    if (table, name) == ("segments", "fixed_by"):
+                        # Every correction made before the word list existed came
+                        # from the refine step.
+                        self._conn.execute(
+                            "UPDATE segments SET fixed_by = 'claude' WHERE text_fixed IS NOT NULL"
+                        )
+
+    # ---- word list (glossary) ------------------------------------------
+
+    def _load_glossary(self) -> None:
+        rows = self._conn.execute("SELECT wrong, right FROM glossary").fetchall()
+        # Longest first, so '호모 선수' wins over a shorter entry inside it.
+        self._glossary = sorted(
+            ((r["wrong"], r["right"]) for r in rows), key=lambda e: -len(e[0])
+        )
+
+    def _gloss(self, text: str) -> str | None:
+        """Text with the word list applied, or None when nothing changed."""
+        fixed = text
+        for wrong, right in self._glossary:
+            if wrong in fixed:
+                fixed = fixed.replace(wrong, right)
+        return fixed if fixed != text else None
+
+    def _regloss(self, rec_id: int | None = None) -> int:
+        """Redo word-list corrections on lines the refine step has not corrected."""
+        sql = (
+            "SELECT recording_id, idx, text, text_fixed FROM segments"
+            " WHERE (fixed_by IS NULL OR fixed_by = 'glossary')"
+        )
+        args: list[Any] = []
+        if rec_id is not None:
+            sql += " AND recording_id = ?"
+            args.append(rec_id)
+        changed = 0
+        for row in self._conn.execute(sql, args).fetchall():
+            fixed = self._gloss(row["text"])
+            if fixed == row["text_fixed"]:
+                continue
+            self._conn.execute(
+                "UPDATE segments SET text_fixed = ?, fixed_nospace = ?, fixed_by = ?"
+                " WHERE recording_id = ? AND idx = ?",
+                (
+                    fixed,
+                    squash(fixed) if fixed else None,
+                    "glossary" if fixed else None,
+                    row["recording_id"],
+                    row["idx"],
+                ),
+            )
+            changed += 1
+        return changed
+
+    def glossary_list(self) -> list[dict[str, str]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT wrong, right FROM glossary ORDER BY wrong"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def glossary_set(self, wrong: str, right: str) -> int | None:
+        """Add or change an entry and apply it. Returns changed lines, None if refused."""
+        wrong, right = " ".join(wrong.split()), " ".join(right.split())
+        if len(squash(wrong)) < MIN_GLOSSARY_WORD or not right or wrong == right:
+            return None
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO glossary (wrong, right) VALUES (?, ?)"
+                " ON CONFLICT(wrong) DO UPDATE SET right = excluded.right",
+                (wrong, right),
+            )
+            self._load_glossary()
+            changed = self._regloss()
+            self._conn.commit()
+        return changed
+
+    def glossary_delete(self, wrong: str) -> int | None:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM glossary WHERE wrong = ?", (wrong,))
+            if not cur.rowcount:
+                return None
+            self._load_glossary()
+            changed = self._regloss()
+            self._conn.commit()
+        return changed
 
     def close(self) -> None:
         with self._lock:
@@ -187,21 +303,29 @@ class NoteDB:
         failed = text is None
         text = "" if text is None else text.strip()
         with self._lock:
+            fixed = self._gloss(text) if text else None
             self._conn.execute(
                 "INSERT INTO segments"
-                " (recording_id, idx, start_s, end_s, text, text_nospace, failed)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)"
+                " (recording_id, idx, start_s, end_s, text, text_nospace, failed,"
+                "  text_fixed, fixed_nospace, fixed_by)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(recording_id, idx) DO UPDATE SET"
                 "  start_s = excluded.start_s, end_s = excluded.end_s,"
                 "  text = CASE WHEN excluded.failed THEN segments.text ELSE excluded.text END,"
                 "  text_nospace = CASE WHEN excluded.failed THEN segments.text_nospace"
                 "   ELSE excluded.text_nospace END,"
-                "  text_fixed = CASE WHEN excluded.failed THEN segments.text_fixed ELSE NULL END,"
+                "  text_fixed = CASE WHEN excluded.failed THEN segments.text_fixed"
+                "   ELSE excluded.text_fixed END,"
                 "  fixed_nospace = CASE WHEN excluded.failed THEN segments.fixed_nospace"
-                "   ELSE NULL END,"
+                "   ELSE excluded.fixed_nospace END,"
+                "  fixed_by = CASE WHEN excluded.failed THEN segments.fixed_by"
+                "   ELSE excluded.fixed_by END,"
                 "  failed = CASE WHEN excluded.failed THEN COALESCE(segments.failed, 0) + 1"
                 "   ELSE 0 END",
-                (rec_id, idx, start, end, text, squash(text), int(failed)),
+                (
+                    rec_id, idx, start, end, text, squash(text), int(failed),
+                    fixed, squash(fixed) if fixed else None, "glossary" if fixed else None,
+                ),
             )
             if progress is not None:
                 self._conn.execute(
@@ -244,7 +368,7 @@ class NoteDB:
             cur = self._conn.execute(
                 "UPDATE recordings SET status = ?, progress = 0, plan = NULL,"
                 " error = NULL, done_at = NULL, title = NULL, refined_at = NULL,"
-                " refine_passes = NULL WHERE id = ?",
+                " refine_passes = NULL, summary = NULL, todos = NULL WHERE id = ?",
                 (STATUS_PENDING, rec_id),
             )
             self._conn.commit()
@@ -310,18 +434,20 @@ class NoteDB:
         date_from: date | None = None,
         date_to: date | None = None,
         name: str | None = None,
+        who: str | None = None,
+        starred: bool = False,
     ) -> list[dict[str, Any]]:
-        """Newest first, optionally filtered by kind, date range and file name / person / title."""
-        where, args = _filters(kind, date_from, date_to, "")
+        """Newest first. Filters: kind, date range, one person, starred, and a word in
+        the file name / person / title / summary / memo."""
+        where, args = _filters(kind, date_from, date_to, "", who, starred)
         if name and name.strip():
             like = f"%{_like_escape(name.strip())}%"
-            where.append(
-                "(name LIKE ? ESCAPE '\\' OR who LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\')"
-            )
-            args += [like, like, like]
+            columns = ("name", "who", "title", "summary", "note")
+            where.append("(" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in columns) + ")")
+            args += [like] * len(columns)
         sql = (
             "SELECT id, name, kind, who, started_at, duration, status, progress, error,"
-            " title, refined_at FROM recordings"
+            " title, refined_at, starred, note FROM recordings"
         )
         if where:
             sql += " WHERE " + " AND ".join(where)
@@ -334,10 +460,46 @@ class NoteDB:
         with self._lock:
             row = self._conn.execute(
                 "SELECT id, path, name, kind, who, started_at, duration, status, progress,"
-                " title, refined_at, refine_passes FROM recordings WHERE id = ?",
+                " title, refined_at, refine_passes, summary, todos, starred, note"
+                " FROM recordings WHERE id = ?",
                 (rec_id,),
             ).fetchone()
-        return dict(row) if row else None
+        if row is None:
+            return None
+        rec = dict(row)
+        rec["todos"] = json.loads(rec["todos"]) if rec["todos"] else []
+        return rec
+
+    def set_mark(self, rec_id: int, starred: bool | None = None, note: str | None = None) -> bool:
+        """Star a recording and/or store the owner's memo. None leaves a value as it is."""
+        sets, args = [], []
+        if starred is not None:
+            sets.append("starred = ?")
+            args.append(1 if starred else None)
+        if note is not None:
+            sets.append("note = ?")
+            args.append(note.strip()[:MAX_NOTE] or None)
+        with self._lock:
+            if not sets:
+                return bool(
+                    self._conn.execute("SELECT 1 FROM recordings WHERE id = ?", (rec_id,)).fetchone()
+                )
+            cur = self._conn.execute(
+                f"UPDATE recordings SET {', '.join(sets)} WHERE id = ?", (*args, rec_id)
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def people(self) -> list[dict[str, Any]]:
+        """Everyone with a name in a file name: how often, how long, when last."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT who, COUNT(*) AS count, MAX(started_at) AS last_at,"
+                " COALESCE(SUM(duration), 0) AS total_s"
+                " FROM recordings WHERE who IS NOT NULL AND who != ''"
+                " GROUP BY who ORDER BY count DESC, last_at DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def transcript(self, rec_id: int) -> list[dict[str, Any]]:
         with self._lock:
@@ -357,20 +519,42 @@ class NoteDB:
         kind: str | None = None,
         date_from: date | None = None,
         date_to: date | None = None,
+        who: str | None = None,
+        starred: bool = False,
     ) -> list[dict[str, Any]]:
-        """Segments whose raw or corrected text contains keyword, ignoring spaces. Newest first."""
+        """Segments whose raw or corrected text contains keyword, ignoring spaces. Newest first.
+
+        Several words: the recording must contain every word (anywhere in it), and
+        the lines that contain any of them are returned.
+        """
         needle = squash(keyword)
         if not needle:
             return []
-        like = f"%{_like_escape(needle)}%"
-        where, args = _filters(kind, date_from, date_to, "r.")
-        where.insert(0, "(s.text_nospace LIKE ? ESCAPE '\\' OR s.fixed_nospace LIKE ? ESCAPE '\\')")
-        args = [like, like] + args
+        match = "({0}text_nospace LIKE ? ESCAPE '\\' OR {0}fixed_nospace LIKE ? ESCAPE '\\')"
+        terms = search_terms(keyword)
+        where, args = _filters(kind, date_from, date_to, "r.", who, starred)
+        if len(terms) <= 1:
+            like = f"%{_like_escape(needle)}%"
+            where.insert(0, match.format("s."))
+            args = [like, like] + args
+        else:
+            likes = [f"%{_like_escape(t)}%" for t in terms]
+            phrase = f"%{_like_escape(needle)}%"
+            first = "(" + " OR ".join(match.format("s.") for _ in [phrase, *likes]) + ")"
+            first_args = [v for like in [phrase, *likes] for v in (like, like)]
+            for like in likes:
+                where.append(
+                    "EXISTS (SELECT 1 FROM segments x WHERE x.recording_id = s.recording_id"
+                    " AND " + match.format("x.") + ")"
+                )
+                args += [like, like]
+            where.insert(0, first)
+            args = first_args + args
         with self._lock:
             rows = self._conn.execute(
                 "SELECT s.recording_id, s.idx, s.start_s, s.end_s,"
                 " COALESCE(NULLIF(s.text_fixed, ''), s.text) AS text, s.text AS raw_text,"
-                " r.name, r.kind, r.who, r.started_at, r.duration, r.title,"
+                " r.name, r.kind, r.who, r.started_at, r.duration, r.title, r.starred,"
                 " (SELECT COALESCE(NULLIF(p.text_fixed, ''), p.text) FROM segments p"
                 "   WHERE p.recording_id = s.recording_id AND p.idx = s.idx - 1) AS prev_text,"
                 " (SELECT COALESCE(NULLIF(n.text_fixed, ''), n.text) FROM segments n"
@@ -403,7 +587,13 @@ class NoteDB:
         return {"recordings": [dict(r) for r in rows], "remaining": int(left)}
 
     def set_refined(
-        self, rec_id: int, title: str, fixes: list[tuple[int, str | None]], passes: int | None = None
+        self,
+        rec_id: int,
+        title: str,
+        fixes: list[tuple[int, str | None]],
+        passes: int | None = None,
+        summary: str | None = None,
+        todos: list[str] | None = None,
     ) -> int | None:
         """Store the title and corrected segment texts. Raw text is never changed.
 
@@ -424,19 +614,34 @@ class NoteDB:
             for idx, text in fixes:
                 if idx not in raw:
                     continue
+                by: str | None = "claude"
                 if text is None:
                     fixed: str | None = ""  # hidden line
                 else:
                     text = text.strip()
                     fixed = None if not text or text == raw[idx].strip() else text
+                    if fixed is None:  # correction withdrawn: the word list applies again
+                        fixed = self._gloss(raw[idx])
+                        by = "glossary" if fixed else None
                 self._conn.execute(
-                    "UPDATE segments SET text_fixed = ?, fixed_nospace = ?"
+                    "UPDATE segments SET text_fixed = ?, fixed_nospace = ?, fixed_by = ?"
                     " WHERE recording_id = ? AND idx = ?",
-                    (fixed, squash(fixed) if fixed else None, rec_id, idx),
+                    (fixed, squash(fixed) if fixed else None, by, rec_id, idx),
                 )
+            summary = (summary or "").strip()[:MAX_SUMMARY] or None
+            items = [" ".join(t.split())[:MAX_TODO] for t in (todos or [])]
+            items = [t for t in items if t][:MAX_TODOS]
             self._conn.execute(
-                "UPDATE recordings SET title = ?, refined_at = ?, refine_passes = ? WHERE id = ?",
-                (title or None, datetime.now().isoformat(timespec="seconds"), passes, rec_id),
+                "UPDATE recordings SET title = ?, refined_at = ?, refine_passes = ?,"
+                " summary = ?, todos = ? WHERE id = ?",
+                (
+                    title or None,
+                    datetime.now().isoformat(timespec="seconds"),
+                    passes,
+                    summary,
+                    json.dumps(items, ensure_ascii=False) if items else None,
+                    rec_id,
+                ),
             )
             count = self._conn.execute(
                 "SELECT COUNT(*) FROM segments WHERE recording_id = ? AND text_fixed IS NOT NULL",
@@ -449,12 +654,14 @@ class NoteDB:
         """Drop title and corrections so the recording is refined again."""
         with self._lock:
             self._conn.execute(
-                "UPDATE segments SET text_fixed = NULL, fixed_nospace = NULL WHERE recording_id = ?",
+                "UPDATE segments SET text_fixed = NULL, fixed_nospace = NULL, fixed_by = NULL"
+                " WHERE recording_id = ?",
                 (rec_id,),
             )
+            self._regloss(rec_id)
             cur = self._conn.execute(
-                "UPDATE recordings SET title = NULL, refined_at = NULL, refine_passes = NULL"
-                " WHERE id = ?",
+                "UPDATE recordings SET title = NULL, refined_at = NULL, refine_passes = NULL,"
+                " summary = NULL, todos = NULL WHERE id = ?",
                 (rec_id,),
             )
             self._conn.commit()
@@ -462,9 +669,14 @@ class NoteDB:
 
 
 def _filters(
-    kind: str | None, date_from: date | None, date_to: date | None, prefix: str
+    kind: str | None,
+    date_from: date | None,
+    date_to: date | None,
+    prefix: str,
+    who: str | None = None,
+    starred: bool = False,
 ) -> tuple[list[str], list[Any]]:
-    """WHERE parts for kind and an inclusive local date range on started_at."""
+    """WHERE parts: kind, inclusive local date range on started_at, one person, starred."""
     where: list[str] = []
     args: list[Any] = []
     if kind:
@@ -476,4 +688,9 @@ def _filters(
     if date_to:
         where.append(f"{prefix}started_at < ?")
         args.append((date_to + timedelta(days=1)).isoformat())
+    if who:
+        where.append(f"{prefix}who = ?")
+        args.append(who)
+    if starred:
+        where.append(f"{prefix}starred = 1")
     return where, args

@@ -19,6 +19,7 @@ from .const import (
     CONF_LANGUAGE,
     CONF_SCAN_INTERVAL,
     CONF_STT_ENTITY,
+    CONF_TODO_ENTITY,
     DEFAULT_ACTIVE_END,
     DEFAULT_ACTIVE_START,
     DEFAULT_LANGUAGE,
@@ -62,6 +63,11 @@ def _schema(hass: HomeAssistant, current: dict[str, Any]) -> vol.Schema:
             vol.Required(
                 CONF_DB_DIR, default=current.get(CONF_DB_DIR, hass.config.path(DOMAIN))
             ): str,
+            # Optional: things to do found by the refine step are added to this list.
+            vol.Optional(
+                CONF_TODO_ENTITY,
+                description={"suggested_value": current.get(CONF_TODO_ENTITY)},
+            ): selector.EntitySelector(selector.EntitySelectorConfig(domain="todo")),
         }
     )
 

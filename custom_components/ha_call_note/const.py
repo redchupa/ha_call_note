@@ -11,6 +11,7 @@ CONF_SCAN_INTERVAL = "scan_interval"
 CONF_ACTIVE_START = "active_start"
 CONF_ACTIVE_END = "active_end"
 CONF_DB_DIR = "db_dir"
+CONF_TODO_ENTITY = "todo_entity"
 
 DEFAULT_LANGUAGE = "ko"
 DEFAULT_SCAN_INTERVAL = 10  # minutes
@@ -32,7 +33,7 @@ DEVICE_MANUFACTURER = "우*만"
 DEVICE_MODEL = "토스 1000-1261-7813"
 DEVICE_SW_VERSION = "커피 한잔은 사랑입니다"
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 PANEL_URL = "call-note"
 PANEL_TITLE = "통화 노트"
 PANEL_ICON = "mdi:phone-message"
