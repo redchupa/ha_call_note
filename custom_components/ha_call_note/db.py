@@ -376,20 +376,43 @@ class NoteDB:
                 "UPDATE recordings SET status = ?, progress = 100, done_at = ? WHERE id = ?",
                 (STATUS_DONE, now, rec_id),
             )
-            chars, failed = self._conn.execute(
-                "SELECT COALESCE(SUM(LENGTH(text_nospace)), 0), COALESCE(SUM(failed > 0), 0)"
-                " FROM segments WHERE recording_id = ?",
-                (rec_id,),
-            ).fetchone()
-            if chars < EMPTY_CHARS and not failed:
-                self._conn.execute(
-                    "UPDATE recordings SET importance = 1, importance_by = 'auto', category = 'empty',"
-                    " refined_at = COALESCE(refined_at, ?),"
-                    " archived = CASE WHEN starred = 1 OR archived = 0 THEN archived ELSE 1 END"
-                    " WHERE id = ? AND importance_by IS NOT 'user'",
-                    (now, rec_id),
-                )
+            self._put_away_if_empty(rec_id, now)
             self._conn.commit()
+
+    def _put_away_if_empty(self, rec_id: int, now: str) -> bool:
+        """Caller holds the lock and commits."""
+        chars, failed = self._conn.execute(
+            "SELECT COALESCE(SUM(LENGTH(text_nospace)), 0), COALESCE(SUM(failed > 0), 0)"
+            " FROM segments WHERE recording_id = ?",
+            (rec_id,),
+        ).fetchone()
+        if chars >= EMPTY_CHARS or failed:
+            return False
+        cur = self._conn.execute(
+            "UPDATE recordings SET importance = 1, importance_by = 'auto', category = 'empty',"
+            " refined_at = COALESCE(refined_at, ?),"
+            " archived = CASE WHEN starred = 1 OR archived = 0 THEN archived ELSE 1 END"
+            " WHERE id = ? AND importance_by IS NOT 'user'",
+            (now, rec_id),
+        )
+        return cur.rowcount > 0
+
+    def sweep_empty(self) -> int:
+        """Put away the recordings that were transcribed before v0.7.0 and had
+        nothing said in them. Only ones nobody refined or scored yet."""
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock:
+            ids = [
+                row["id"]
+                for row in self._conn.execute(
+                    "SELECT id FROM recordings WHERE status = ? AND refined_at IS NULL"
+                    " AND importance IS NULL",
+                    (STATUS_DONE,),
+                )
+            ]
+            count = sum(self._put_away_if_empty(rec_id, now) for rec_id in ids)
+            self._conn.commit()
+        return count
 
     def fail(self, rec_id: int, error: str) -> None:
         with self._lock:

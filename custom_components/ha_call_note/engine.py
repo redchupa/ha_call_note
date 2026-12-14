@@ -112,6 +112,12 @@ class CallNoteEngine:
             except Exception:  # keep the loop alive whatever one scan does
                 _LOGGER.exception("Folder scan failed")
             try:
+                swept = await self.hass.async_add_executor_job(self.db.sweep_empty)
+                if swept:
+                    _LOGGER.info("Put %d recordings with nothing said in them away", swept)
+            except Exception:
+                _LOGGER.exception("Putting silent recordings away failed")
+            try:
                 # Once a day: a copy of the database (titles, corrections, memos).
                 if await self.hass.async_add_executor_job(self.db.backup):
                     _LOGGER.info("Wrote today's backup of the notes database")

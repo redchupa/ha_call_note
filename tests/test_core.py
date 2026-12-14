@@ -698,6 +698,12 @@ def test_nothing_said_is_put_away_without_refining(store, monkeypatch):
     rec = store.get_recording(silent)
     assert (rec["importance"], rec["category"], rec["archived"]) == (1, "empty", 1)
     assert [r["id"] for r in store.refine_queue()["recordings"]] == [talk]
+    # Recordings finished before this existed are caught by the sweep.
+    monkeypatch.setattr(db_mod, "EMPTY_CHARS", 0)
+    old = _done(store, "/m/old.m4a", "call", None, datetime(2026, 4, 1), ["네"])
+    monkeypatch.setattr(db_mod, "EMPTY_CHARS", 8)
+    assert store.sweep_empty() == 1 and store.sweep_empty() == 0
+    assert store.get_recording(old)["archived"] == 1 and store.get_recording(talk)["archived"] is None
     # A piece the engine could not understand is not silence.
     rid = store.add_recording("/m/c.m4a", "c.m4a", 1, "call", None, datetime(2026, 5, 3))
     store.set_plan(rid, 30.0, [(0.0, 30.0)])
