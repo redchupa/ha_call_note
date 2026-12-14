@@ -69,8 +69,9 @@ _ADDED_COLUMNS = {
         "fixed_nospace": "TEXT",
         # How many times the STT engine failed on this piece; 0 or NULL once it worked.
         "failed": "INTEGER",
-        # Who wrote text_fixed: 'glossary' (word list, redone when the list changes)
-        # or 'claude' (refine step, never touched by the word list).
+        # Who wrote text_fixed: 'glossary' (word list, redone when the list changes),
+        # 'claude' (refine step, never touched by the word list) or 'user' (typed in
+        # the panel; nothing else may overwrite it).
         "fixed_by": "TEXT",
     },
 }
@@ -80,6 +81,7 @@ MAX_SUMMARY = 600
 MAX_TODOS = 10
 MAX_TODO = 200
 MAX_NOTE = 2000
+MAX_EDIT = 4000
 MIN_GLOSSARY_WORD = 2  # a one-letter entry would rewrite half of every transcript
 # A failed piece is tried again this many times in all before it is left alone.
 MAX_SEGMENT_TRIES = 3
@@ -257,16 +259,18 @@ class NoteDB:
             return cur.lastrowid if cur.rowcount else 0
 
     def next_job(self) -> dict[str, Any] | None:
-        """Unfinished recording to work on: resume 'processing' first, then newest first.
+        """Unfinished recording to work on: always the newest one.
 
         Newest first so a call from today is searchable within minutes even while
-        years of old recordings are still waiting in the backlog.
+        years of old recordings are still waiting. A half-done older recording
+        ('processing') does not go first: the worker leaves it when something
+        newer arrives and resumes it later from the piece it stopped at.
         """
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM recordings WHERE status IN (?, ?)"
-                " ORDER BY status = ? DESC, started_at DESC, id DESC LIMIT 1",
-                (STATUS_PROCESSING, STATUS_PENDING, STATUS_PROCESSING),
+                " ORDER BY started_at DESC, id DESC LIMIT 1",
+                (STATUS_PROCESSING, STATUS_PENDING),
             ).fetchone()
         return dict(row) if row else None
 
@@ -314,12 +318,12 @@ class NoteDB:
                 "  text = CASE WHEN excluded.failed THEN segments.text ELSE excluded.text END,"
                 "  text_nospace = CASE WHEN excluded.failed THEN segments.text_nospace"
                 "   ELSE excluded.text_nospace END,"
-                "  text_fixed = CASE WHEN excluded.failed THEN segments.text_fixed"
-                "   ELSE excluded.text_fixed END,"
-                "  fixed_nospace = CASE WHEN excluded.failed THEN segments.fixed_nospace"
-                "   ELSE excluded.fixed_nospace END,"
-                "  fixed_by = CASE WHEN excluded.failed THEN segments.fixed_by"
-                "   ELSE excluded.fixed_by END,"
+                "  text_fixed = CASE WHEN excluded.failed OR segments.fixed_by = 'user'"
+                "   THEN segments.text_fixed ELSE excluded.text_fixed END,"
+                "  fixed_nospace = CASE WHEN excluded.failed OR segments.fixed_by = 'user'"
+                "   THEN segments.fixed_nospace ELSE excluded.fixed_nospace END,"
+                "  fixed_by = CASE WHEN excluded.failed OR segments.fixed_by = 'user'"
+                "   THEN segments.fixed_by ELSE excluded.fixed_by END,"
                 "  failed = CASE WHEN excluded.failed THEN COALESCE(segments.failed, 0) + 1"
                 "   ELSE 0 END",
                 (
@@ -402,7 +406,7 @@ class NoteDB:
             }
             current = self._conn.execute(
                 "SELECT id, name, kind, who, started_at, duration, progress"
-                " FROM recordings WHERE status = ? LIMIT 1",
+                " FROM recordings WHERE status = ? ORDER BY started_at DESC, id DESC LIMIT 1",
                 (STATUS_PROCESSING,),
             ).fetchone()
             refined = self._conn.execute(
@@ -506,7 +510,7 @@ class NoteDB:
             return [
                 dict(r)
                 for r in self._conn.execute(
-                    "SELECT idx, start_s, end_s, text, text_fixed, failed FROM segments"
+                    "SELECT idx, start_s, end_s, text, text_fixed, failed, fixed_by FROM segments"
                     " WHERE recording_id = ? ORDER BY idx",
                     (rec_id,),
                 )
@@ -608,7 +612,9 @@ class NoteDB:
             raw = {
                 row["idx"]: row["text"]
                 for row in self._conn.execute(
-                    "SELECT idx, text FROM segments WHERE recording_id = ?", (rec_id,)
+                    "SELECT idx, text FROM segments WHERE recording_id = ?"
+                    " AND (fixed_by IS NULL OR fixed_by != 'user')",  # the owner's edits stay
+                    (rec_id,),
                 )
             }
             for idx, text in fixes:
@@ -650,12 +656,39 @@ class NoteDB:
             self._conn.commit()
         return int(count)
 
+    def edit_segment(self, rec_id: int, idx: int, text: str | None) -> dict[str, Any] | None:
+        """Store what the owner typed for one line. Raw text is never changed.
+
+        None, an empty text or the raw text itself withdraws the edit (the word
+        list applies again). Returns the line's new state, None for an unknown line.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT text FROM segments WHERE recording_id = ? AND idx = ?", (rec_id, idx)
+            ).fetchone()
+            if row is None:
+                return None
+            text = " ".join((text or "").split())[:MAX_EDIT]
+            if text and text != " ".join(row["text"].split()):
+                fixed: str | None = text
+                by: str | None = "user"
+            else:
+                fixed = self._gloss(row["text"])
+                by = "glossary" if fixed else None
+            self._conn.execute(
+                "UPDATE segments SET text_fixed = ?, fixed_nospace = ?, fixed_by = ?"
+                " WHERE recording_id = ? AND idx = ?",
+                (fixed, squash(fixed) if fixed else None, by, rec_id, idx),
+            )
+            self._conn.commit()
+        return {"idx": idx, "text_fixed": fixed, "fixed_by": by}
+
     def clear_refined(self, rec_id: int) -> bool:
-        """Drop title and corrections so the recording is refined again."""
+        """Drop title and corrections so the recording is refined again. The owner's edits stay."""
         with self._lock:
             self._conn.execute(
                 "UPDATE segments SET text_fixed = NULL, fixed_nospace = NULL, fixed_by = NULL"
-                " WHERE recording_id = ?",
+                " WHERE recording_id = ? AND (fixed_by IS NULL OR fixed_by != 'user')",
                 (rec_id,),
             )
             self._regloss(rec_id)

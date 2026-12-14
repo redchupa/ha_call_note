@@ -269,6 +269,18 @@ audio { width: 100%; }
 .line.now { background: rgba(var(--cn-rgb), .12); border-left-color: var(--cn-primary); }
 .line.focus { outline: 2px solid var(--cn-mark); outline-offset: -2px; }
 .line.failed .txt { opacity: .6; font-style: italic; }
+.line .txt { flex: 1; min-width: 0; }
+.line button.ed { width: 28px; height: 28px; opacity: 0; flex: none; color: var(--cn-text2); }
+.line:hover button.ed, .line button.ed:focus { opacity: 1; }
+@media (hover: none) { .line button.ed { opacity: .55; } }
+.line.user .txt { text-decoration: underline solid rgba(var(--cn-rgb), .7); text-underline-offset: 4px; }
+.line.editing { cursor: default; background: rgba(var(--cn-rgb), .06); }
+.editor { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.editor textarea { width: 100%; min-height: 72px; resize: vertical; font: inherit; line-height: 1.6; color: var(--cn-text);
+  background: var(--cn-card); border: 1px solid var(--cn-primary); border-radius: 8px; padding: 6px 8px; }
+.editor .raw { font-size: calc(12px * var(--cn-scale)); color: var(--cn-text2); }
+.editor .btns { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.editor .hint { font-size: 12px; color: var(--cn-text2); margin-left: auto; }
 .line.fixed .txt { text-decoration: underline dotted rgba(var(--cn-rgb), .55); text-underline-offset: 4px; }
 .star { color: #f5b301; flex: none; }
 button.icon.on { color: #f5b301; }
@@ -994,9 +1006,31 @@ class HaCallNotePanel extends HTMLElement {
       this._onTime(audio.currentTime);
     });
     detailEl.querySelector('[data-rate="1"]').classList.add("on");
-    detailEl.querySelector("#lines").addEventListener("click", (ev) => {
+    const linesEl = detailEl.querySelector("#lines");
+    linesEl.addEventListener("click", (ev) => {
+      const pencil = ev.target.closest("[data-edit]");
+      if (pencil) {
+        this._editLine(Number(pencil.dataset.edit));
+        return;
+      }
       const line = ev.target.closest(".line");
-      if (line) this._seek(Number(line.dataset.start), true);
+      if (!line) return;
+      if (line.classList.contains("editing")) {
+        const act = ev.target.closest("[data-act]")?.dataset.act;
+        const idx = Number(line.dataset.idx);
+        if (act === "save") this._saveLine(idx, line.querySelector("textarea").value);
+        else if (act === "revert") this._saveLine(idx, null);
+        else if (act === "cancel") this._renderLines();
+        else if (act === "listen") this._seek(Number(line.dataset.start), true);
+        return; // clicks inside the editor never move the player
+      }
+      this._seek(Number(line.dataset.start), true);
+    });
+    linesEl.addEventListener("keydown", (ev) => {
+      const line = ev.target.closest(".line.editing");
+      if (!line) return;
+      if (ev.key === "Escape") this._renderLines();
+      if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) this._saveLine(Number(line.dataset.idx), ev.target.value);
     });
     this._renderLines();
     if (this._detail.focusIdx !== null && this._detail.focusIdx !== undefined) this._scrollTo(this._detail.focusIdx);
@@ -1013,14 +1047,18 @@ class HaCallNotePanel extends HTMLElement {
         .filter((s) => this._prefs.raw || s.text_fixed !== "")
         .map((s) => {
           const fixed = !this._prefs.raw && s.text_fixed != null;
+          const byUser = fixed && s.fixed_by === "user";
           const text = this._lineText(s);
           const failedOnly = !!s.failed && !text;
-          const tip = fixed ? ` title="원문: ${esc(s.text)}"` : "";
+          const tip = fixed ? ` title="${byUser ? "직접 고친 줄 · " : ""}원문: ${esc(s.text)}"` : "";
+          const pencil = this._prefs.raw
+            ? ""
+            : `<button class="icon ed" data-edit="${s.idx}" title="이 줄 직접 고치기"><ha-icon icon="mdi:pencil-outline"></ha-icon></button>`;
           const body = failedOnly
             ? `<span class="txt">${s.failed >= MAX_TRIES ? "이 부분은 알아듣지 못했어요" : "이 부분은 알아듣지 못해서 다시 시도할 예정이에요"}</span>`
             : `<span class="txt">${highlight(text, keyword)}</span>`;
-          return `<div class="line${s.idx === focusIdx ? " focus" : ""}${fixed ? " fixed" : ""}${failedOnly ? " failed" : ""}" data-idx="${s.idx}" data-start="${s.start_s}"${tip}>
-            <span class="time">${fmtTime(s.start_s)}</span>${body}</div>`;
+          return `<div class="line${s.idx === focusIdx ? " focus" : ""}${fixed ? " fixed" : ""}${byUser ? " user" : ""}${failedOnly ? " failed" : ""}" data-idx="${s.idx}" data-start="${s.start_s}"${tip}>
+            <span class="time">${fmtTime(s.start_s)}</span>${body}${pencil}</div>`;
         })
         .join("");
     }
@@ -1035,6 +1073,52 @@ class HaCallNotePanel extends HTMLElement {
     this._detail.matchPos = Math.max(0, this._detail.matches.findIndex((s) => s.idx === focusIdx));
     this._renderFinder();
     this._nowIdx = -1;
+  }
+
+  // ---- fixing a line by hand -------------------------------------------
+
+  _editLine(idx) {
+    const seg = this._detail?.segments.find((s) => s.idx === idx);
+    const line = this.shadowRoot.querySelector(`#lines .line[data-idx="${idx}"]`);
+    if (!seg || !line) return;
+    this.shadowRoot.querySelectorAll("#lines .line.editing").forEach(() => this._renderLines());
+    const target = this.shadowRoot.querySelector(`#lines .line[data-idx="${idx}"]`);
+    const shown = seg.text_fixed || seg.text || "";
+    target.className = "line editing";
+    target.removeAttribute("title");
+    target.innerHTML = `<span class="time">${fmtTime(seg.start_s)}</span>
+      <div class="editor">
+        <textarea maxlength="4000" placeholder="들리는 대로 적어 주세요">${esc(shown)}</textarea>
+        ${seg.text ? `<div class="raw">받아쓰기 원문: ${esc(seg.text)}</div>` : ""}
+        <div class="btns">
+          <button class="chip on" data-act="save">저장</button>
+          <button class="chip" data-act="cancel">취소</button>
+          <button class="chip" data-act="listen" title="이 줄을 처음부터 다시 듣기">▶ 다시 듣기</button>
+          ${seg.text_fixed != null ? `<button class="chip" data-act="revert" title="고친 내용을 버리고 받아쓰기 원문으로">원문으로</button>` : ""}
+          <span class="hint" id="edMsg">Ctrl+Enter 저장 · Esc 취소</span>
+        </div>
+      </div>`;
+    const area = target.querySelector("textarea");
+    area.focus();
+    area.setSelectionRange(area.value.length, area.value.length);
+  }
+
+  async _saveLine(idx, text) {
+    const d = this._detail;
+    const seg = d?.segments.find((s) => s.idx === idx);
+    if (!seg) return;
+    try {
+      const msg = { type: `${DOMAIN}/edit_segment`, recording_id: d.rec.id, idx };
+      if (text !== null) msg.text = text;
+      const res = await this._ws(msg);
+      seg.text_fixed = res.text_fixed;
+      seg.fixed_by = res.fixed_by;
+      this._renderLines();
+      this._onTime(this._$("audio")?.currentTime || 0);
+    } catch (err) {
+      const m = this._$("edMsg");
+      if (m) m.textContent = `저장하지 못했어요: ${err.message || err}`;
+    }
   }
 
   _renderFinder() {

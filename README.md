@@ -29,6 +29,7 @@
   - **여러 단어로 찾기**: "보일러 수리"처럼 띄어 쓰면 두 말이 모두 나온 녹음만 찾고, 각 말이 나온 곳을 보여 줍니다.
   - **상대별 모아 보기**: "상대별"을 누르면 누구와 몇 번, 언제 마지막으로, 모두 얼마나 통화했는지 보이고, 한 명을 누르면 그 사람 녹음만 봅니다.
   - **별표와 메모**: 중요한 녹음에 별표를 붙여 따로 모아 보고, 녹음마다 내 메모를 적어 둘 수 있습니다.
+  - **직접 고치기**: 대본 줄 옆의 연필을 누르면 그 줄을 들으면서 직접 고칠 수 있습니다. 직접 고친 줄은 사전이나 Claude 다듬기가 덮어쓰지 않고, 고친 말로 검색됩니다. 원문은 그대로 남아 "원문으로"를 누르면 되돌아갑니다.
   - **자주 틀리는 단어 사전**: 받아쓰기가 늘 똑같이 틀리는 말(예: 직비 → 지그비)을 등록하면 대본에서 바로 고쳐 보여 주고, 바른 말로도 검색됩니다. 원문은 그대로 남고, 사전에서 지우면 되돌아갑니다.
   - **테마**: HA 테마를 따르거나 라이트·다크·종이·숲·밤하늘·고대비 중에 고를 수 있고, 글자 크기도 4단계로 바꿉니다. 고른 값은 그 브라우저에 기억됩니다.
 - **Claude로 다듬기 (선택)**
@@ -38,7 +39,7 @@
   - 감시 폴더를 주기적으로 확인하고, 동기화가 끝난(크기가 더 안 바뀌는) 파일만 등록합니다.
   - ffmpeg로 무음 구간을 찾아 5~30초 조각으로 나누고, 한 번에 한 조각씩 STT에 보냅니다. 그래서 처리 중에도 HA가 느려지지 않습니다. 긴 쉼이 없으면 말 사이 짧은 숨 자리에서 잘라, 단어가 반으로 잘리는 일을 줄입니다.
   - STT가 한 조각을 끝내 못 알아들으면 빈 줄로 묻어 두지 않고 "못 알아들은 곳"으로 표시합니다. 대기열이 비면 그 조각만 다시 시도합니다 (최대 3번).
-  - **최신 녹음부터** 처리합니다. 예전 녹음이 수천 개 밀려 있어도 오늘 통화는 몇 분 안에 검색됩니다.
+  - **항상 최신 녹음부터** 처리합니다. 예전 녹음이 수천 개 밀려 있어도 오늘 통화는 몇 분 안에 검색됩니다. 긴 옛 녹음을 변환하던 중에 새 녹음이 들어와도 새 녹음을 먼저 하고, 하던 녹음은 멈춘 조각부터 이어 갑니다.
   - 원하면 정해진 시간대(예: 새벽 1시~7시)에만 처리하게 할 수 있습니다.
 - **엔티티**: 처리 대기 수, 변환 완료 수, 진행률, 마지막 녹음 센서
 - **액션**: `ha_call_note.rescan`(지금 폴더 확인), `ha_call_note.retranscribe`(한 녹음 다시 변환), `ha_call_note.retry_errors`(오류 난 녹음과 끝내 못 알아들은 조각 다시 시도)
@@ -165,6 +166,7 @@ LLM에게 받아쓰기를 고치게 하면 들리지 않은 말을 지어내는 
 - Sensors (queue, transcribed, progress, last recording), actions (`rescan`, `retranscribe`, `retry_errors`) and the `ha_call_note_transcribed` event.
 - Search with several words, a per-person view, stars and memos, and a word list that fixes words the STT engine keeps getting wrong (raw text is kept).
 - The optional Claude step also writes a short summary and to-dos, which can go to a `todo` entity.
+- Fix any line by hand in the panel (raw text is kept; your edits are never overwritten). The newest recording always goes first, even when it arrives while an older one is half done.
 - Pieces the STT engine fails on are marked, shown in the panel, and retried when the queue is empty. Cuts fall on a short breath when no longer pause is near, so words are rarely split.
 - File names follow Samsung's defaults (`통화 <name>_YYMMDD_HHMMSS.m4a` for calls, `음성 YYMMDD_HHMMSS.m4a` for voice notes); anything else is listed as "other" with the file time.
 

@@ -133,8 +133,14 @@ async def cmd_source(ha: HomeAssistant, args: argparse.Namespace) -> None:
         pairs = ", ".join(f"{e['wrong']} -> {e['right']}" for e in glossary)
         lines.insert(1, f"# word list (already applied in the panel): {pairs}")
     chars = 0
+    edited = [str(seg["idx"]) for seg in segments if seg.get("fixed_by") == "user"]
+    if edited:
+        # The owner typed these lines in the panel. They are shown as typed and
+        # Call Note ignores any "fixes" entry for them.
+        lines.insert(1, "# owner-edited lines (already correct, leave them out of fixes): " + ", ".join(edited))
     for seg in segments:
-        text = " ".join((seg.get("text") or "").split())
+        text = seg.get("text_fixed") if seg.get("fixed_by") == "user" else seg.get("text")
+        text = " ".join((text or "").split())
         chars += len(text)
         lines.append(f"{seg['idx']}\t{clock(seg['start_s'])}\t{text}")
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")

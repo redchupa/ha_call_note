@@ -227,6 +227,12 @@ class CallNoteEngine:
         for idx in range(start_idx, len(plan)):
             if not self._allowed_now():
                 return  # pick up here again when the window opens
+            if idx > start_idx:
+                # A newer recording arrived meanwhile: do that one first. This one
+                # keeps its finished pieces and is resumed later.
+                newest = await self.hass.async_add_executor_job(self.db.next_job)
+                if newest is not None and newest["id"] != rec_id:
+                    return
             seg_start, seg_end = plan[idx]
             try:
                 pcm = await audio.decode_segment(ffmpeg, job["path"], seg_start, seg_end)

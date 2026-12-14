@@ -166,10 +166,8 @@ def test_queue_and_resume(store):
     # Newest pending first.
     assert store.next_job()["id"] == a
     store.set_plan(b, 60.0, [(0.0, 30.0), (30.0, 60.0)])
-    # A job already in progress wins over newer pending ones (resume after restart).
-    job = store.next_job()
-    assert job["id"] == b
-    assert json.loads(job["plan"]) == [[0.0, 30.0], [30.0, 60.0]]
+    # A half-done older job does not go before a newer one; its plan is kept for later.
+    assert store.next_job()["id"] == a
 
     store.save_segment(b, 0, 0.0, 30.0, " 안녕하세요 냉장 고가 ", 50.0)
     assert store.done_segment_count(b) == 1
@@ -182,8 +180,16 @@ def test_queue_and_resume(store):
     stats = store.stats()
     assert (stats["pending"], stats["done"]) == (1, 1)
     assert stats["last"]["id"] == b
-    # With nothing in progress, the newest remaining one is next.
     assert store.next_job()["id"] == a
+    # Once the newer one is done, the half-done one comes back with its plan.
+    c = store.add_recording("/m/c.m4a", "c.m4a", 10, "call", None, datetime(2025, 12, 1))
+    store.set_plan(c, 60.0, [(0.0, 30.0), (30.0, 60.0)])
+    store.set_plan(a, 30.0, [(0.0, 30.0)])
+    store.save_segment(a, 0, 0.0, 30.0, "가", 100.0)
+    store.finish(a)
+    job = store.next_job()
+    assert job["id"] == c
+    assert json.loads(job["plan"]) == [[0.0, 30.0], [30.0, 60.0]]
 
 
 def test_search_ignores_spaces_and_has_context(store):
@@ -473,6 +479,50 @@ def test_summary_and_todos(store):
     store.clear_refined(rid)
     rec = store.get_recording(rid)
     assert (rec["summary"], rec["todos"], rec["starred"]) == (None, [], 1)
+
+
+def test_newest_recording_goes_first_even_over_a_half_done_one(store):
+    old = store.add_recording("/m/old.m4a", "old.m4a", 1, "call", None, datetime(2026, 1, 1))
+    assert store.next_job()["id"] == old
+    store.set_plan(old, 60.0, [(0.0, 30.0), (30.0, 60.0)])  # now 'processing'
+    store.save_segment(old, 0, 0.0, 30.0, "가", 50.0)
+
+    new = store.add_recording("/m/new.m4a", "new.m4a", 1, "call", None, datetime(2026, 2, 1))
+    assert store.next_job()["id"] == new  # the worker leaves the old one for now
+    store.set_plan(new, 30.0, [(0.0, 30.0)])
+    store.save_segment(new, 0, 0.0, 30.0, "나", 100.0)
+    store.finish(new)
+
+    assert store.next_job()["id"] == old  # resumed from the piece it stopped at
+    assert store.done_segment_count(old) == 1
+
+
+def test_owner_edit_wins_over_everything_and_can_be_withdrawn(store):
+    rid = _done(store, "/m/a.m4a", "call", None, datetime(2026, 1, 1), ["직비 허브 삿어요", "안녕하세요"])
+    store.glossary_set("직비", "지그비")
+    assert store.edit_segment(rid, 9, "x") is None
+
+    line = store.edit_segment(rid, 0, "  지그비 허브를  샀어요 ")
+    assert line == {"idx": 0, "text_fixed": "지그비 허브를 샀어요", "fixed_by": "user"}
+    seg = store.transcript(rid)[0]
+    assert (seg["text"], seg["fixed_by"]) == ("직비 허브 삿어요", "user")  # raw text kept
+    assert {h["idx"] for h in store.search("샀어요")} == {0}
+
+    # The refine step, the word list and a retried piece all leave it alone.
+    store.set_refined(rid, "제목", [(0, "다른 문장"), (1, "안녕하세요.")])
+    store.glossary_set("직비", "Zigbee")
+    store.save_segment(rid, 0, 0.0, 30.0, "직비 허브 삿어요", None)
+    segs = store.transcript(rid)
+    assert segs[0]["text_fixed"] == "지그비 허브를 샀어요"
+    assert segs[1]["text_fixed"] == "안녕하세요."
+    store.clear_refined(rid)
+    segs = store.transcript(rid)
+    assert (segs[0]["text_fixed"], segs[1]["text_fixed"]) == ("지그비 허브를 샀어요", None)
+
+    # Withdrawing: the word list applies again; typing the raw text also withdraws.
+    assert store.edit_segment(rid, 0, None) == {"idx": 0, "text_fixed": "Zigbee 허브 삿어요", "fixed_by": "glossary"}
+    store.edit_segment(rid, 1, "안녕하세요 반갑습니다")
+    assert store.edit_segment(rid, 1, "안녕하세요") == {"idx": 1, "text_fixed": None, "fixed_by": None}
 
 
 # ---- scanner --------------------------------------------------------------

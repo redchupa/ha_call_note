@@ -27,6 +27,7 @@ def async_register(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_set_refined)
     websocket_api.async_register_command(hass, ws_clear_refined)
     websocket_api.async_register_command(hass, ws_people)
+    websocket_api.async_register_command(hass, ws_edit_segment)
     websocket_api.async_register_command(hass, ws_set_mark)
     websocket_api.async_register_command(hass, ws_glossary_list)
     websocket_api.async_register_command(hass, ws_glossary_set)
@@ -325,3 +326,29 @@ async def ws_glossary_delete(hass: HomeAssistant, connection: websocket_api.Acti
         return
     async_dispatcher_send(hass, SIGNAL_UPDATED)
     connection.send_result(msg["id"], {"changed_lines": changed})
+
+
+# ---- the owner's own corrections ---------------------------------------------
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/edit_segment",
+        vol.Required("recording_id"): int,
+        vol.Required("idx"): vol.All(int, vol.Range(min=0)),
+        # Leave out (or send the raw text) to withdraw the edit.
+        vol.Optional("text"): vol.All(str, vol.Length(max=8000)),
+    }
+)
+@websocket_api.async_response
+async def ws_edit_segment(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    if (db := _db(hass, connection, msg["id"])) is None:
+        return
+    line = await hass.async_add_executor_job(
+        db.edit_segment, msg["recording_id"], msg["idx"], msg.get("text")
+    )
+    if line is None:
+        connection.send_error(msg["id"], "not_found", "Unknown line")
+        return
+    connection.send_result(msg["id"], line)
