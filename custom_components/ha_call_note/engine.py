@@ -85,6 +85,7 @@ class CallNoteEngine:
         self._wake = asyncio.Event()
         self._scan_lock = asyncio.Lock()
         self._stt_warned = False
+        self._stt_down = False  # the engine did not answer the last time it was asked
 
     # ---- lifecycle ----------------------------------------------------
 
@@ -247,6 +248,10 @@ class CallNoteEngine:
                 self._notify()
                 return
             text = await self._transcribe(entity, metadata, pcm)
+            if text is None and not await self._engine_alive(entity, metadata):
+                await self._wait_for_engine()
+                return  # nothing stored: resumes at this segment
+            self._stt_down = False
             if text is None:
                 failures_in_row += 1
                 if failures_in_row >= 5:
@@ -293,6 +298,9 @@ class CallNoteEngine:
         except (audio.AudioError, OSError):
             pcm = None
         text = await self._transcribe(entity, metadata, pcm) if pcm is not None else None
+        if pcm is not None and text is None and not await self._engine_alive(entity, metadata):
+            await self._wait_for_engine()
+            return  # the engine is off, the piece is not to blame
         await self.hass.async_add_executor_job(
             self.db.save_segment, rec_id, idx, piece["start_s"], piece["end_s"], text, None
         )
@@ -300,6 +308,31 @@ class CallNoteEngine:
         if text is None:
             _LOGGER.debug("Piece %d of recording %d failed again", idx, rec_id)
             await asyncio.sleep(RETRY_FAIL_PAUSE)
+
+    async def _engine_alive(self, entity: Any, metadata: SpeechMetadata) -> bool:
+        """Does the STT engine answer at all? Asked with one second of silence.
+
+        An engine on another machine may be switched off. A piece that failed
+        because nobody answered must wait, not be marked as not understood.
+        """
+
+        async def silence() -> AsyncIterator[bytes]:
+            yield bytes(audio.BYTES_PER_SECOND)
+
+        try:
+            result = await entity.internal_async_process_audio_stream(metadata, silence())
+        except Exception:
+            return False
+        return result.result == SpeechResultState.SUCCESS
+
+    async def _wait_for_engine(self) -> None:
+        if not self._stt_down:
+            self._stt_down = True
+            _LOGGER.warning(
+                "The STT engine %s does not answer; recordings wait until it is back",
+                self.stt_entity_id,
+            )
+        await asyncio.sleep(STT_DOWN_PAUSE)
 
     async def _transcribe(self, entity: Any, metadata: SpeechMetadata, pcm: bytes) -> str | None:
         """Send one segment to the STT entity. None when every retry failed."""
