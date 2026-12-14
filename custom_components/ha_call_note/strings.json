@@ -1,0 +1,81 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Call Note",
+        "description": "Transcribe phone call and voice recordings with a local speech-to-text entity.",
+        "data": {
+          "stt_entity": "Speech-to-text entity",
+          "folders": "Recording folders (one per line)",
+          "language": "Language",
+          "scan_interval": "Scan interval",
+          "active_start": "Work from (hour)",
+          "active_end": "Work until (hour)",
+          "db_dir": "Transcript database folder"
+        },
+        "data_description": {
+          "stt_entity": "Pick a local engine such as the Whisper app. A cloud engine would send your recordings outside your home.",
+          "folders": "For example /media/recordings. Subfolders are included.",
+          "active_start": "Same value in both hour fields means any time.",
+          "db_dir": "Transcripts are stored here. If this folder is in your backups, so are your transcripts."
+        }
+      }
+    },
+    "error": {
+      "no_folders": "Enter at least one folder.",
+      "folder_not_found": "One of the folders does not exist."
+    },
+    "abort": {
+      "single_instance_allowed": "Call Note is already set up."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Call Note",
+        "data": {
+          "stt_entity": "Speech-to-text entity",
+          "folders": "Recording folders (one per line)",
+          "language": "Language",
+          "scan_interval": "Scan interval",
+          "active_start": "Work from (hour)",
+          "active_end": "Work until (hour)",
+          "db_dir": "Transcript database folder"
+        }
+      }
+    },
+    "error": {
+      "no_folders": "Enter at least one folder.",
+      "folder_not_found": "One of the folders does not exist."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "queue": { "name": "Queue" },
+      "done": { "name": "Transcribed" },
+      "progress": { "name": "Progress" },
+      "last_recording": { "name": "Last recording" }
+    }
+  },
+  "services": {
+    "rescan": {
+      "name": "Rescan folders",
+      "description": "Look for new recordings now."
+    },
+    "retranscribe": {
+      "name": "Transcribe again",
+      "description": "Delete the transcript of a recording and transcribe it again.",
+      "fields": {
+        "recording_id": { "name": "Recording ID", "description": "ID shown in the panel or in sensor attributes." }
+      }
+    },
+    "retry_errors": {
+      "name": "Retry failed recordings",
+      "description": "Queue every recording that failed again."
+    }
+  },
+  "exceptions": {
+    "not_loaded": { "message": "Call Note is not set up." },
+    "unknown_recording": { "message": "There is no recording with that ID." }
+  }
+}

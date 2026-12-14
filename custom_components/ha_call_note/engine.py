@@ -1,0 +1,278 @@
+"""Background work: scan folders, then transcribe one segment at a time."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from datetime import datetime
+import json
+import logging
+from typing import Any
+
+from homeassistant.components.ffmpeg import get_ffmpeg_manager
+from homeassistant.components.stt import (
+    AudioBitRates,
+    AudioChannels,
+    AudioCodecs,
+    AudioFormats,
+    AudioSampleRates,
+    SpeechMetadata,
+    SpeechResultState,
+    async_get_speech_to_text_entity,
+)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.util import dt as dt_util
+
+from . import audio
+from .const import (
+    AUDIO_EXTENSIONS,
+    CONF_ACTIVE_END,
+    CONF_ACTIVE_START,
+    CONF_FOLDERS,
+    CONF_LANGUAGE,
+    CONF_SCAN_INTERVAL,
+    CONF_STT_ENTITY,
+    DEFAULT_ACTIVE_END,
+    DEFAULT_ACTIVE_START,
+    DEFAULT_LANGUAGE,
+    DEFAULT_SCAN_INTERVAL,
+    EVENT_TRANSCRIBED,
+    SIGNAL_UPDATED,
+)
+from .db import NoteDB
+from .filename_parser import parse_filename
+from .scanner import scan_folders, sizes
+
+_LOGGER = logging.getLogger(__name__)
+
+STABLE_WAIT = 20  # seconds between the two size checks of a new file
+STT_RETRIES = 3
+STT_DOWN_PAUSE = 300  # seconds to wait when the STT engine keeps failing
+CHUNK_BYTES = 8192
+
+
+def parse_folders(raw: str) -> list[str]:
+    """One folder per line in the config flow."""
+    return [line.strip() for line in raw.splitlines() if line.strip()]
+
+
+def in_active_window(hour: int, start: int, end: int) -> bool:
+    """True when work is allowed at this hour. start == end means always."""
+    if start == end:
+        return True
+    if start < end:
+        return start <= hour < end
+    return hour >= start or hour < end
+
+
+class CallNoteEngine:
+    """Owns the scan loop and the single transcription worker."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, db: NoteDB) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.db = db
+        conf = {**entry.data, **entry.options}
+        self.stt_entity_id: str = conf[CONF_STT_ENTITY]
+        self.folders = parse_folders(conf[CONF_FOLDERS])
+        self.language: str = conf.get(CONF_LANGUAGE, DEFAULT_LANGUAGE)
+        self.scan_interval = int(conf.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)) * 60
+        self.active_start = int(conf.get(CONF_ACTIVE_START, DEFAULT_ACTIVE_START))
+        self.active_end = int(conf.get(CONF_ACTIVE_END, DEFAULT_ACTIVE_END))
+        self._wake = asyncio.Event()
+        self._scan_lock = asyncio.Lock()
+        self._stt_warned = False
+
+    # ---- lifecycle ----------------------------------------------------
+
+    def start(self) -> None:
+        self.entry.async_create_background_task(
+            self.hass, self._scan_loop(), "ha_call_note scan"
+        )
+        self.entry.async_create_background_task(
+            self.hass, self._worker_loop(), "ha_call_note worker"
+        )
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def _notify(self) -> None:
+        async_dispatcher_send(self.hass, SIGNAL_UPDATED)
+
+    # ---- scanning -------------------------------------------------------
+
+    async def _scan_loop(self) -> None:
+        while True:
+            try:
+                await self.async_scan()
+            except Exception:  # keep the loop alive whatever one scan does
+                _LOGGER.exception("Folder scan failed")
+            await asyncio.sleep(self.scan_interval)
+
+    async def async_scan(self) -> int:
+        """Register new, fully uploaded files. Returns how many were added."""
+        async with self._scan_lock:
+            found = await self.hass.async_add_executor_job(
+                scan_folders, self.folders, AUDIO_EXTENSIONS
+            )
+            known = await self.hass.async_add_executor_job(self.db.known_paths)
+            new = {p: f for p, f in found.items() if p not in known}
+            if not new:
+                return 0
+            # A file still being uploaded keeps growing: check its size twice.
+            await asyncio.sleep(STABLE_WAIT)
+            now_sizes = await self.hass.async_add_executor_job(sizes, list(new))
+            added = 0
+            for path, file in new.items():
+                if now_sizes.get(path) != file.size:
+                    continue
+                mtime = datetime.fromtimestamp(file.mtime)
+                parsed = parse_filename(file.name, mtime)
+                await self.hass.async_add_executor_job(
+                    self.db.add_recording,
+                    path,
+                    file.name,
+                    file.size,
+                    parsed.kind,
+                    parsed.who,
+                    parsed.started_at,
+                )
+                added += 1
+            if added:
+                _LOGGER.info("Queued %d new recording(s)", added)
+                self._notify()
+                self.wake()
+            return added
+
+    # ---- transcription ----------------------------------------------------
+
+    def _allowed_now(self) -> bool:
+        return in_active_window(dt_util.now().hour, self.active_start, self.active_end)
+
+    async def _worker_loop(self) -> None:
+        while True:
+            try:
+                if not self._allowed_now():
+                    await asyncio.sleep(300)
+                    continue
+                job = await self.hass.async_add_executor_job(self.db.next_job)
+                if job is None:
+                    self._wake.clear()
+                    try:
+                        await asyncio.wait_for(self._wake.wait(), timeout=600)
+                    except TimeoutError:
+                        pass
+                    continue
+                await self._process(job)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _LOGGER.exception("Transcription worker error")
+                await asyncio.sleep(60)
+
+    def _metadata(self) -> SpeechMetadata:
+        return SpeechMetadata(
+            language=self.language,
+            format=AudioFormats.WAV,
+            codec=AudioCodecs.PCM,
+            bit_rate=AudioBitRates.BITRATE_16,
+            sample_rate=AudioSampleRates.SAMPLERATE_16000,
+            channel=AudioChannels.CHANNEL_MONO,
+        )
+
+    async def _process(self, job: dict[str, Any]) -> None:
+        rec_id: int = job["id"]
+        entity = async_get_speech_to_text_entity(self.hass, self.stt_entity_id)
+        if entity is None:
+            if not self._stt_warned:
+                _LOGGER.warning("STT entity %s is not available yet", self.stt_entity_id)
+                self._stt_warned = True
+            await asyncio.sleep(60)
+            return
+        self._stt_warned = False
+        metadata = self._metadata()
+        if not entity.check_metadata(metadata):
+            await self.hass.async_add_executor_job(
+                self.db.fail,
+                rec_id,
+                f"{self.stt_entity_id} does not accept {self.language} 16 kHz PCM",
+            )
+            self._notify()
+            return
+
+        ffmpeg = get_ffmpeg_manager(self.hass).binary
+        if job["plan"]:
+            plan = [tuple(p) for p in json.loads(job["plan"])]
+        else:
+            try:
+                duration, silences = await audio.analyze(ffmpeg, job["path"])
+            except (audio.AudioError, OSError) as err:
+                await self.hass.async_add_executor_job(self.db.fail, rec_id, str(err))
+                self._notify()
+                return
+            plan = audio.plan_segments(duration, silences)
+            await self.hass.async_add_executor_job(self.db.set_plan, rec_id, duration, plan)
+            self._notify()
+
+        start_idx = await self.hass.async_add_executor_job(self.db.done_segment_count, rec_id)
+        failures_in_row = 0
+        for idx in range(start_idx, len(plan)):
+            if not self._allowed_now():
+                return  # pick up here again when the window opens
+            seg_start, seg_end = plan[idx]
+            try:
+                pcm = await audio.decode_segment(ffmpeg, job["path"], seg_start, seg_end)
+            except (audio.AudioError, OSError) as err:
+                await self.hass.async_add_executor_job(self.db.fail, rec_id, str(err))
+                self._notify()
+                return
+            text = await self._transcribe(entity, metadata, pcm)
+            if text is None:
+                failures_in_row += 1
+                if failures_in_row >= 5:
+                    _LOGGER.warning(
+                        "STT keeps failing; pausing %d s before retrying", STT_DOWN_PAUSE
+                    )
+                    await asyncio.sleep(STT_DOWN_PAUSE)
+                    return  # resumes at this segment
+                text = ""
+            else:
+                failures_in_row = 0
+            progress = round((idx + 1) * 100 / len(plan), 1)
+            await self.hass.async_add_executor_job(
+                self.db.save_segment, rec_id, idx, seg_start, seg_end, text, progress
+            )
+            self._notify()
+
+        await self.hass.async_add_executor_job(self.db.finish, rec_id)
+        self._notify()
+        # Event carries no names or transcript text: events are stored in the recorder.
+        self.hass.bus.async_fire(
+            EVENT_TRANSCRIBED,
+            {
+                "recording_id": rec_id,
+                "kind": job["kind"],
+                "started_at": job["started_at"],
+                "segments": len(plan),
+            },
+        )
+
+    async def _transcribe(self, entity: Any, metadata: SpeechMetadata, pcm: bytes) -> str | None:
+        """Send one segment to the STT entity. None when every retry failed."""
+
+        async def stream() -> AsyncIterator[bytes]:
+            for pos in range(0, len(pcm), CHUNK_BYTES):
+                yield pcm[pos : pos + CHUNK_BYTES]
+
+        for attempt in range(STT_RETRIES):
+            try:
+                result = await entity.internal_async_process_audio_stream(metadata, stream())
+            except Exception as err:  # STT engines raise many different errors
+                _LOGGER.debug("STT attempt %d failed: %s", attempt + 1, err)
+            else:
+                if result.result == SpeechResultState.SUCCESS:
+                    return result.text or ""
+            await asyncio.sleep(5 * (attempt + 1))
+        return None

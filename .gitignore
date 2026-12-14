@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Virtual env
+.venv/
+venv/
+
+# Environment
+.env
+.env.local
+*.env
+
+# IDE
+.vscode/
+.idea/
+.DS_Store
+
+# Test
+.pytest_cache/
+.coverage
+.ruff_cache/
+
+# Real call recordings and transcripts — NEVER commit
+*.m4a
+*.mp3
+*.amr
+*.3gp
+*.aac
+*.ogg
+*.opus
+*.wav
+recordings/
+call_recordings/
+transcripts/
+_private/
+*.db
+*.real.*
+# Synthetic fixtures are the only audio allowed
+!tests/fixtures/synthetic_*.wav
+
+# HA test instance
+config/.storage/
+config/secrets.yaml
+
+# Local dev notes (personal environment details)
+PLAN.md
+CLAUDE.md

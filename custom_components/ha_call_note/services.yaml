@@ -1,0 +1,10 @@
+rescan:
+retranscribe:
+  fields:
+    recording_id:
+      required: true
+      selector:
+        number:
+          min: 1
+          mode: box
+retry_errors:

@@ -1,0 +1,81 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "통화 노트",
+        "description": "통화·음성 녹음을 HA 안의 음성 인식(STT)으로 텍스트로 바꿉니다.",
+        "data": {
+          "stt_entity": "음성 인식(STT) 엔티티",
+          "folders": "녹음 폴더 (한 줄에 하나)",
+          "language": "언어",
+          "scan_interval": "폴더 확인 간격",
+          "active_start": "처리 시작 시각 (시)",
+          "active_end": "처리 종료 시각 (시)",
+          "db_dir": "대본 DB 저장 폴더"
+        },
+        "data_description": {
+          "stt_entity": "Whisper 앱 같은 로컬 엔진을 고르세요. 클라우드 엔진을 고르면 녹음이 집 밖으로 전송됩니다.",
+          "folders": "예: /media/recordings. 하위 폴더도 함께 확인합니다.",
+          "active_start": "시작과 종료를 같은 값으로 두면 시간 제한 없이 처리합니다.",
+          "db_dir": "대본이 여기에 저장됩니다. 이 폴더가 백업에 포함되면 대본도 백업에 들어갑니다."
+        }
+      }
+    },
+    "error": {
+      "no_folders": "폴더를 하나 이상 입력하세요.",
+      "folder_not_found": "없는 폴더가 있습니다."
+    },
+    "abort": {
+      "single_instance_allowed": "통화 노트는 이미 설정되어 있습니다."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "통화 노트",
+        "data": {
+          "stt_entity": "음성 인식(STT) 엔티티",
+          "folders": "녹음 폴더 (한 줄에 하나)",
+          "language": "언어",
+          "scan_interval": "폴더 확인 간격",
+          "active_start": "처리 시작 시각 (시)",
+          "active_end": "처리 종료 시각 (시)",
+          "db_dir": "대본 DB 저장 폴더"
+        }
+      }
+    },
+    "error": {
+      "no_folders": "폴더를 하나 이상 입력하세요.",
+      "folder_not_found": "없는 폴더가 있습니다."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "queue": { "name": "처리 대기" },
+      "done": { "name": "변환 완료" },
+      "progress": { "name": "진행률" },
+      "last_recording": { "name": "마지막 녹음" }
+    }
+  },
+  "services": {
+    "rescan": {
+      "name": "폴더 다시 확인",
+      "description": "새 녹음이 있는지 지금 확인합니다."
+    },
+    "retranscribe": {
+      "name": "다시 변환",
+      "description": "녹음의 대본을 지우고 처음부터 다시 변환합니다.",
+      "fields": {
+        "recording_id": { "name": "녹음 ID", "description": "패널이나 센서 속성에 표시되는 ID" }
+      }
+    },
+    "retry_errors": {
+      "name": "실패한 녹음 다시 시도",
+      "description": "실패한 녹음을 모두 다시 대기열에 넣습니다."
+    }
+  },
+  "exceptions": {
+    "not_loaded": { "message": "통화 노트가 설정되어 있지 않습니다." },
+    "unknown_recording": { "message": "해당 ID의 녹음이 없습니다." }
+  }
+}

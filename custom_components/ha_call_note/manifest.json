@@ -1,0 +1,23 @@
+{
+  "domain": "ha_call_note",
+  "name": "Call Note",
+  "codeowners": [
+    "@redchupa"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "ffmpeg",
+    "frontend",
+    "http",
+    "panel_custom",
+    "stt",
+    "websocket_api"
+  ],
+  "documentation": "https://github.com/redchupa/ha_call_note",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/redchupa/ha_call_note/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.2.0"
+}

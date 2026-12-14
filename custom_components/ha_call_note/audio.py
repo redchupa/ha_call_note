@@ -1,0 +1,148 @@
+"""Audio helpers built on the ffmpeg binary Home Assistant already ships.
+
+- probe the duration
+- find silences (silencedetect)
+- plan 5~30 s segments that cut at silences
+- decode one segment to 16 kHz mono 16-bit PCM
+
+Pure module: the ffmpeg path is passed in, no Home Assistant imports.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+
+SAMPLE_RATE = 16000
+BYTES_PER_SECOND = SAMPLE_RATE * 2  # mono, 16-bit
+
+MIN_SEGMENT = 5.0
+MAX_SEGMENT = 30.0
+
+_DURATION = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_SILENCE_START = re.compile(r"silence_start:\s*(-?\d+(?:\.\d+)?)")
+_SILENCE_END = re.compile(r"silence_end:\s*(-?\d+(?:\.\d+)?)")
+
+
+class AudioError(Exception):
+    """ffmpeg could not read the file."""
+
+
+def parse_duration(ffmpeg_stderr: str) -> float | None:
+    """Read 'Duration: 00:39:03.71' from ffmpeg output."""
+    if match := _DURATION.search(ffmpeg_stderr):
+        hours, minutes, seconds = match.groups()
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    return None
+
+
+def parse_silences(ffmpeg_stderr: str, duration: float) -> list[tuple[float, float]]:
+    """Read silencedetect lines into (start, end) pairs."""
+    silences: list[tuple[float, float]] = []
+    start: float | None = None
+    for line in ffmpeg_stderr.splitlines():
+        if match := _SILENCE_START.search(line):
+            start = max(0.0, float(match[1]))
+        elif (match := _SILENCE_END.search(line)) and start is not None:
+            silences.append((start, float(match[1])))
+            start = None
+    if start is not None:  # silence runs to the end of the file
+        silences.append((start, duration))
+    return silences
+
+
+def plan_segments(
+    duration: float,
+    silences: list[tuple[float, float]],
+    min_len: float = MIN_SEGMENT,
+    max_len: float = MAX_SEGMENT,
+) -> list[tuple[float, float]]:
+    """Split [0, duration] into pieces of at most max_len seconds.
+
+    Each cut is placed in the middle of a silence when one exists between
+    min_len and max_len after the previous cut; otherwise it is forced at
+    max_len.
+    """
+    if duration <= 0:
+        return []
+    cuts = sorted((s + e) / 2 for s, e in silences)
+    segments: list[tuple[float, float]] = []
+    start = 0.0
+    while duration - start > max_len:
+        window = [c for c in cuts if start + min_len < c <= start + max_len]
+        cut = window[-1] if window else start + max_len
+        segments.append((round(start, 2), round(cut, 2)))
+        start = cut
+    remainder = duration - start
+    if segments and remainder < 1.0:
+        last_start, _ = segments.pop()
+        segments.append((last_start, round(duration, 2)))
+    else:
+        segments.append((round(start, 2), round(duration, 2)))
+    return segments
+
+
+async def _run(ffmpeg: str, *args: str) -> tuple[int, bytes, str]:
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await proc.communicate()
+    except asyncio.CancelledError:
+        proc.kill()
+        await proc.wait()
+        raise
+    return proc.returncode or 0, stdout, stderr.decode("utf-8", "replace")
+
+
+async def analyze(
+    ffmpeg: str, path: str, noise_db: int = -35, min_silence: float = 0.4
+) -> tuple[float, list[tuple[float, float]]]:
+    """Return (duration, silences) with one decoding pass over the file."""
+    code, _, stderr = await _run(
+        ffmpeg,
+        "-nostats",
+        "-i",
+        path,
+        "-vn",
+        "-af",
+        f"silencedetect=noise={noise_db}dB:d={min_silence}",
+        "-f",
+        "null",
+        "-",
+    )
+    duration = parse_duration(stderr)
+    if code != 0 or duration is None:
+        raise AudioError(stderr.strip().splitlines()[-1] if stderr.strip() else "ffmpeg failed")
+    return duration, parse_silences(stderr, duration)
+
+
+async def decode_segment(ffmpeg: str, path: str, start: float, end: float) -> bytes:
+    """Decode [start, end) to raw 16 kHz mono s16le PCM."""
+    code, stdout, stderr = await _run(
+        ffmpeg,
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{start:.2f}",
+        "-t",
+        f"{max(0.1, end - start):.2f}",
+        "-i",
+        path,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(SAMPLE_RATE),
+        "-f",
+        "s16le",
+        "-",
+    )
+    if code != 0:
+        raise AudioError(stderr.strip() or "ffmpeg failed")
+    return stdout
