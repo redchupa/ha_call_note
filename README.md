@@ -32,11 +32,12 @@
   - Claude API 키를 쓰지 않습니다. 내 PC의 Claude Code 세션이 [스킬 문서](claude/SKILL.md)대로 대본을 읽고 다듬습니다 (세션 사용량으로 동작). 자세한 내용은 아래 "Claude로 다듬기"를 보세요.
 - **처리 방식**
   - 감시 폴더를 주기적으로 확인하고, 동기화가 끝난(크기가 더 안 바뀌는) 파일만 등록합니다.
-  - ffmpeg로 무음 구간을 찾아 5~30초 조각으로 나누고, 한 번에 한 조각씩 STT에 보냅니다. 그래서 처리 중에도 HA가 느려지지 않습니다.
+  - ffmpeg로 무음 구간을 찾아 5~30초 조각으로 나누고, 한 번에 한 조각씩 STT에 보냅니다. 그래서 처리 중에도 HA가 느려지지 않습니다. 긴 쉼이 없으면 말 사이 짧은 숨 자리에서 잘라, 단어가 반으로 잘리는 일을 줄입니다.
+  - STT가 한 조각을 끝내 못 알아들으면 빈 줄로 묻어 두지 않고 "못 알아들은 곳"으로 표시합니다. 대기열이 비면 그 조각만 다시 시도합니다 (최대 3번).
   - **최신 녹음부터** 처리합니다. 예전 녹음이 수천 개 밀려 있어도 오늘 통화는 몇 분 안에 검색됩니다.
   - 원하면 정해진 시간대(예: 새벽 1시~7시)에만 처리하게 할 수 있습니다.
 - **엔티티**: 처리 대기 수, 변환 완료 수, 진행률, 마지막 녹음 센서
-- **액션**: `ha_call_note.rescan`(지금 폴더 확인), `ha_call_note.retranscribe`(한 녹음 다시 변환), `ha_call_note.retry_errors`(오류 난 녹음 다시 시도)
+- **액션**: `ha_call_note.rescan`(지금 폴더 확인), `ha_call_note.retranscribe`(한 녹음 다시 변환), `ha_call_note.retry_errors`(오류 난 녹음과 끝내 못 알아들은 조각 다시 시도)
 - **이벤트**: 녹음 하나가 끝나면 `ha_call_note_transcribed`
 
 ## 필요한 것
@@ -158,6 +159,7 @@ LLM에게 받아쓰기를 고치게 하면 들리지 않은 말을 지어내는 
 - Search by date range (today, 7 days, month, year or custom) and by file name / other party / title. Six panel themes plus "follow HA", and four text sizes.
 - Optional Claude Code step (no API key: it runs in your own Claude Code session, see `claude/SKILL.md`): a one-line title per recording and a corrected transcript in three passes (read for context, draft fixes, verify each fix against the raw text and revert unsupported ones). Raw text is kept and searchable; the panel can show either.
 - Sensors (queue, transcribed, progress, last recording), actions (`rescan`, `retranscribe`, `retry_errors`) and the `ha_call_note_transcribed` event.
+- Pieces the STT engine fails on are marked, shown in the panel, and retried when the queue is empty. Cuts fall on a short breath when no longer pause is near, so words are rarely split.
 - File names follow Samsung's defaults (`통화 <name>_YYMMDD_HHMMSS.m4a` for calls, `음성 YYMMDD_HHMMSS.m4a` for voice notes); anything else is listed as "other" with the file time.
 
 Install via HACS as a custom repository (Integration), restart, then add **Call Note** under Settings → Devices & services. Recording and storing calls, and sharing transcripts, is your responsibility — please respect the other party's privacy.

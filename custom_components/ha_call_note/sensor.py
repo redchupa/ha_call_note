@@ -93,7 +93,10 @@ class QueueSensor(CallNoteSensor):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        return {"errors": self._stats.get("error", 0)}
+        return {
+            "errors": self._stats.get("error", 0),
+            "failed_pieces": self._stats.get("failed_segments", 0),
+        }
 
 
 class DoneSensor(CallNoteSensor):

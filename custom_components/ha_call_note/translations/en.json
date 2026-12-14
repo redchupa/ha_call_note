@@ -71,7 +71,7 @@
     },
     "retry_errors": {
       "name": "Retry failed recordings",
-      "description": "Queue every recording that failed again."
+      "description": "Queue every recording that failed again and give pieces that could not be understood new tries."
     }
   },
   "exceptions": {

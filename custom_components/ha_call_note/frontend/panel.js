@@ -9,6 +9,7 @@ const PAGE = 100;
 const SEARCH_LIMIT = 500;
 const SIGN_SECONDS = 6 * 3600; // long enough to listen to a three-hour call
 const LEAD_IN = 2; // start playback a little before the matching sentence
+const MAX_TRIES = 3; // same as MAX_SEGMENT_TRIES in db.py
 const STORE = "ha_call_note.prefs";
 
 // Panel colours. "ha" follows the Home Assistant theme; the others are fixed.
@@ -262,6 +263,7 @@ audio { width: 100%; }
 .line:hover { background: rgba(127,127,127,.08); }
 .line.now { background: rgba(var(--cn-rgb), .12); border-left-color: var(--cn-primary); }
 .line.focus { outline: 2px solid var(--cn-mark); outline-offset: -2px; }
+.line.failed .txt { opacity: .6; font-style: italic; }
 .line.fixed .txt { text-decoration: underline dotted rgba(var(--cn-rgb), .55); text-underline-offset: 4px; }
 .placeholder { display: flex; align-items: center; justify-content: center; height: 100%; color: var(--cn-text2); text-align: center; padding: 24px; line-height: 1.6; }
 `;
@@ -516,6 +518,7 @@ class HaCallNotePanel extends HTMLElement {
       if (s.refined) parts.push(`제목 ${s.refined.toLocaleString()}`);
       if (s.pending) parts.push(`대기 ${s.pending.toLocaleString()}`);
       if (s.error) parts.push(`오류 ${s.error.toLocaleString()}`);
+      if (s.failed_segments) parts.push(`못 알아들은 곳 ${s.failed_segments.toLocaleString()}`);
       this._$("stats").textContent = parts.join(" · ");
     } catch (_err) {
       /* stats are decoration; the list shows the real error */
@@ -675,7 +678,7 @@ class HaCallNotePanel extends HTMLElement {
         this._ws({ type: "auth/sign_path", path: `/api/${DOMAIN}/audio/${recId}`, expires: SIGN_SECONDS }),
       ]);
       if (token !== this._detailToken) return;
-      const segments = data.segments.filter((s) => s.text || s.text_fixed);
+      const segments = data.segments.filter((s) => s.text || s.text_fixed || s.failed);
       this._detail = { rec: data.recording, segments, keyword, focusIdx };
       this._renderDetail(signed.path, start);
       this._renderList();
@@ -795,9 +798,14 @@ class HaCallNotePanel extends HTMLElement {
         .filter((s) => this._prefs.raw || s.text_fixed !== "")
         .map((s) => {
           const fixed = !this._prefs.raw && s.text_fixed != null;
+          const text = this._lineText(s);
+          const failedOnly = !!s.failed && !text;
           const tip = fixed ? ` title="원문: ${esc(s.text)}"` : "";
-          return `<div class="line${s.idx === focusIdx ? " focus" : ""}${fixed ? " fixed" : ""}" data-idx="${s.idx}" data-start="${s.start_s}"${tip}>
-            <span class="time">${fmtTime(s.start_s)}</span><span class="txt">${highlight(this._lineText(s), keyword)}</span></div>`;
+          const body = failedOnly
+            ? `<span class="txt">${s.failed >= MAX_TRIES ? "이 부분은 알아듣지 못했어요" : "이 부분은 알아듣지 못해서 다시 시도할 예정이에요"}</span>`
+            : `<span class="txt">${highlight(text, keyword)}</span>`;
+          return `<div class="line${s.idx === focusIdx ? " focus" : ""}${fixed ? " fixed" : ""}${failedOnly ? " failed" : ""}" data-idx="${s.idx}" data-start="${s.start_s}"${tip}>
+            <span class="time">${fmtTime(s.start_s)}</span>${body}</div>`;
         })
         .join("");
     }

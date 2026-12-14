@@ -59,10 +59,14 @@ _ADDED_COLUMNS = {
     "segments": {
         "text_fixed": "TEXT",  # corrected text; NULL when the raw text was kept
         "fixed_nospace": "TEXT",
+        # How many times the STT engine failed on this piece; 0 or NULL once it worked.
+        "failed": "INTEGER",
     },
 }
 
 MAX_TITLE = 120
+# A failed piece is tried again this many times in all before it is left alone.
+MAX_SEGMENT_TRIES = 3
 
 _SPACES = re.compile(r"\s+")
 
@@ -96,6 +100,11 @@ class NoteDB:
             for name, sql_type in columns.items():
                 if name not in have:
                     self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
+                    if (table, name) == ("segments", "failed"):
+                        # Before v0.3.1 a failed piece was stored as an empty line, the
+                        # same as real silence. Try every empty line once more: silence
+                        # comes back empty again and is then marked as fine.
+                        self._conn.execute("UPDATE segments SET failed = 1 WHERE text = ''")
 
     def close(self) -> None:
         with self._lock:
@@ -162,20 +171,55 @@ class NoteDB:
         return int(row[0])
 
     def save_segment(
-        self, rec_id: int, idx: int, start: float, end: float, text: str, progress: float
+        self,
+        rec_id: int,
+        idx: int,
+        start: float,
+        end: float,
+        text: str | None,
+        progress: float | None,
     ) -> None:
-        text = text.strip()
+        """Store one piece. text None means the STT engine failed on it.
+
+        A failure keeps any earlier text and counts one more failed try; a success
+        replaces the text, clears the count and drops a correction made for old text.
+        """
+        failed = text is None
+        text = "" if text is None else text.strip()
         with self._lock:
             self._conn.execute(
-                "INSERT OR REPLACE INTO segments"
-                " (recording_id, idx, start_s, end_s, text, text_nospace)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (rec_id, idx, start, end, text, squash(text)),
+                "INSERT INTO segments"
+                " (recording_id, idx, start_s, end_s, text, text_nospace, failed)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(recording_id, idx) DO UPDATE SET"
+                "  start_s = excluded.start_s, end_s = excluded.end_s,"
+                "  text = CASE WHEN excluded.failed THEN segments.text ELSE excluded.text END,"
+                "  text_nospace = CASE WHEN excluded.failed THEN segments.text_nospace"
+                "   ELSE excluded.text_nospace END,"
+                "  text_fixed = CASE WHEN excluded.failed THEN segments.text_fixed ELSE NULL END,"
+                "  fixed_nospace = CASE WHEN excluded.failed THEN segments.fixed_nospace"
+                "   ELSE NULL END,"
+                "  failed = CASE WHEN excluded.failed THEN COALESCE(segments.failed, 0) + 1"
+                "   ELSE 0 END",
+                (rec_id, idx, start, end, text, squash(text), int(failed)),
             )
-            self._conn.execute(
-                "UPDATE recordings SET progress = ? WHERE id = ?", (progress, rec_id)
-            )
+            if progress is not None:
+                self._conn.execute(
+                    "UPDATE recordings SET progress = ? WHERE id = ?", (progress, rec_id)
+                )
             self._conn.commit()
+
+    def next_failed_segment(self, max_tries: int = MAX_SEGMENT_TRIES) -> dict[str, Any] | None:
+        """A piece of a finished recording that the STT engine failed on, newest first."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT s.recording_id, s.idx, s.start_s, s.end_s, s.failed, r.path"
+                " FROM segments s JOIN recordings r ON r.id = s.recording_id"
+                " WHERE s.failed > 0 AND s.failed < ? AND r.status = ?"
+                " ORDER BY r.started_at DESC, s.idx ASC LIMIT 1",
+                (max_tries, STATUS_DONE),
+            ).fetchone()
+        return dict(row) if row else None
 
     def finish(self, rec_id: int) -> None:
         with self._lock:
@@ -207,13 +251,20 @@ class NoteDB:
             return cur.rowcount > 0
 
     def retry_errors(self) -> int:
+        """Queue failed recordings again and give failed pieces new tries.
+
+        Returns how many recordings and pieces were put back.
+        """
         with self._lock:
             cur = self._conn.execute(
                 "UPDATE recordings SET status = ?, error = NULL WHERE status = ?",
                 (STATUS_PENDING, STATUS_ERROR),
             )
+            pieces = self._conn.execute(
+                "UPDATE segments SET failed = 1 WHERE failed >= ?", (MAX_SEGMENT_TRIES,)
+            )
             self._conn.commit()
-            return cur.rowcount
+            return cur.rowcount + pieces.rowcount
 
     # ---- read side (sensors, panel) ----------------------------------
 
@@ -233,6 +284,9 @@ class NoteDB:
             refined = self._conn.execute(
                 "SELECT COUNT(*) FROM recordings WHERE refined_at IS NOT NULL"
             ).fetchone()[0]
+            failed = self._conn.execute(
+                "SELECT COUNT(*) FROM segments WHERE failed > 0"
+            ).fetchone()[0]
             last = self._conn.execute(
                 "SELECT id, name, kind, who, started_at, duration, done_at"
                 " FROM recordings WHERE status = ? ORDER BY done_at DESC LIMIT 1",
@@ -243,6 +297,7 @@ class NoteDB:
             "done": counts.get(STATUS_DONE, 0),
             "error": counts.get(STATUS_ERROR, 0),
             "refined": int(refined),
+            "failed_segments": int(failed),
             "current": dict(current) if current else None,
             "last": dict(last) if last else None,
         }
@@ -289,7 +344,7 @@ class NoteDB:
             return [
                 dict(r)
                 for r in self._conn.execute(
-                    "SELECT idx, start_s, end_s, text, text_fixed FROM segments"
+                    "SELECT idx, start_s, end_s, text, text_fixed, failed FROM segments"
                     " WHERE recording_id = ? ORDER BY idx",
                     (rec_id,),
                 )

@@ -18,6 +18,10 @@ BYTES_PER_SECOND = SAMPLE_RATE * 2  # mono, 16-bit
 
 MIN_SEGMENT = 5.0
 MAX_SEGMENT = 30.0
+# A pause this long is a clean place to cut. Shorter ones (a breath between words)
+# are only used when a window has no clean pause, so a word is not cut in half.
+CLEAN_PAUSE = 0.4
+SHORTEST_PAUSE = 0.15
 
 _DURATION = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _SILENCE_START = re.compile(r"silence_start:\s*(-?\d+(?:\.\d+)?)")
@@ -59,18 +63,24 @@ def plan_segments(
 ) -> list[tuple[float, float]]:
     """Split [0, duration] into pieces of at most max_len seconds.
 
-    Each cut is placed in the middle of a silence when one exists between
-    min_len and max_len after the previous cut; otherwise it is forced at
-    max_len.
+    Each cut is placed in the middle of a silence that lies between min_len and
+    max_len after the previous cut: the latest pause of at least CLEAN_PAUSE
+    seconds, else the longest shorter pause, else the cut is forced at max_len.
     """
     if duration <= 0:
         return []
-    cuts = sorted((s + e) / 2 for s, e in silences)
+    pauses = sorted(((s + e) / 2, e - s) for s, e in silences)
     segments: list[tuple[float, float]] = []
     start = 0.0
     while duration - start > max_len:
-        window = [c for c in cuts if start + min_len < c <= start + max_len]
-        cut = window[-1] if window else start + max_len
+        window = [p for p in pauses if start + min_len < p[0] <= start + max_len]
+        clean = [p for p in window if p[1] >= CLEAN_PAUSE - 1e-6]
+        if clean:
+            cut = clean[-1][0]
+        elif window:
+            cut = max(window, key=lambda p: p[1])[0]
+        else:
+            cut = start + max_len
         segments.append((round(start, 2), round(cut, 2)))
         start = cut
     remainder = duration - start
@@ -101,7 +111,7 @@ async def _run(ffmpeg: str, *args: str) -> tuple[int, bytes, str]:
 
 
 async def analyze(
-    ffmpeg: str, path: str, noise_db: int = -35, min_silence: float = 0.4
+    ffmpeg: str, path: str, noise_db: int = -35, min_silence: float = SHORTEST_PAUSE
 ) -> tuple[float, list[tuple[float, float]]]:
     """Return (duration, silences) with one decoding pass over the file."""
     code, _, stderr = await _run(

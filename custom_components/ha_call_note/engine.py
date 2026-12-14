@@ -50,6 +50,7 @@ _LOGGER = logging.getLogger(__name__)
 STABLE_WAIT = 20  # seconds between the two size checks of a new file
 STT_RETRIES = 3
 STT_DOWN_PAUSE = 300  # seconds to wait when the STT engine keeps failing
+RETRY_FAIL_PAUSE = 120  # seconds to wait after a failed piece failed again
 CHUNK_BYTES = 8192
 
 
@@ -159,6 +160,11 @@ class CallNoteEngine:
                     continue
                 job = await self.hass.async_add_executor_job(self.db.next_job)
                 if job is None:
+                    # Queue empty: give pieces the STT engine failed on another try.
+                    piece = await self.hass.async_add_executor_job(self.db.next_failed_segment)
+                    if piece is not None:
+                        await self._retry_piece(piece)
+                        continue
                     self._wake.clear()
                     try:
                         await asyncio.wait_for(self._wake.wait(), timeout=600)
@@ -237,7 +243,7 @@ class CallNoteEngine:
                     )
                     await asyncio.sleep(STT_DOWN_PAUSE)
                     return  # resumes at this segment
-                text = ""
+                # Stored as failed, not as silence: it is tried again once the queue is empty.
             else:
                 failures_in_row = 0
             progress = round((idx + 1) * 100 / len(plan), 1)
@@ -258,6 +264,30 @@ class CallNoteEngine:
                 "segments": len(plan),
             },
         )
+
+    async def _retry_piece(self, piece: dict[str, Any]) -> None:
+        """Transcribe one piece of a finished recording again."""
+        entity = async_get_speech_to_text_entity(self.hass, self.stt_entity_id)
+        if entity is None:
+            await asyncio.sleep(60)
+            return
+        metadata = self._metadata()
+        ffmpeg = get_ffmpeg_manager(self.hass).binary
+        rec_id, idx = piece["recording_id"], piece["idx"]
+        try:
+            pcm = await audio.decode_segment(
+                ffmpeg, piece["path"], piece["start_s"], piece["end_s"]
+            )
+        except (audio.AudioError, OSError):
+            pcm = None
+        text = await self._transcribe(entity, metadata, pcm) if pcm is not None else None
+        await self.hass.async_add_executor_job(
+            self.db.save_segment, rec_id, idx, piece["start_s"], piece["end_s"], text, None
+        )
+        self._notify()
+        if text is None:
+            _LOGGER.debug("Piece %d of recording %d failed again", idx, rec_id)
+            await asyncio.sleep(RETRY_FAIL_PAUSE)
 
     async def _transcribe(self, entity: Any, metadata: SpeechMetadata, pcm: bytes) -> str | None:
         """Send one segment to the STT entity. None when every retry failed."""

@@ -129,6 +129,15 @@ def test_plan_three_hours_is_bounded():
         assert 0 < e1 - s1 <= audio.MAX_SEGMENT
 
 
+def test_plan_prefers_clean_pause_then_longest_breath():
+    # Window 0~30 s: only breaths (0.2 s at 10 s, 0.3 s at 20 s) -> cut at the longer one.
+    # Next window: a clean 0.5 s pause at 40 s wins over a later breath at 45 s.
+    silences = [(9.9, 10.1), (19.85, 20.15), (39.75, 40.25), (44.9, 45.1)]
+    plan = audio.plan_segments(70.0, silences)
+    assert plan[0] == (0.0, 20.0)
+    assert plan[1] == (20.0, 40.0)
+
+
 def test_plan_empty():
     assert audio.plan_segments(0, []) == []
     assert audio.plan_segments(3.2, []) == [(0.0, 3.2)]
@@ -312,6 +321,67 @@ def test_old_database_gets_new_columns(tmp_path):
     store = db_mod.NoteDB(path)  # migrates
     rid = _done(store, "/m/a.m4a", "call", None, datetime(2026, 1, 1), ["가"])
     assert store.set_refined(rid, "제목", [(0, "나")]) == 1
+    store.close()
+
+
+def test_failed_piece_is_marked_and_retried(store):
+    rid = store.add_recording("/m/a.m4a", "a.m4a", 1, "call", None, datetime(2026, 1, 1))
+    store.set_plan(rid, 60.0, [(0.0, 30.0), (30.0, 60.0)])
+    store.save_segment(rid, 0, 0.0, 30.0, "안녕하세요", 50)
+    store.save_segment(rid, 1, 30.0, 60.0, None, 100)  # STT failed
+    # Not retried while the recording is still being transcribed.
+    assert store.next_failed_segment() is None
+    store.finish(rid)
+    assert store.stats()["failed_segments"] == 1
+    assert [s["failed"] for s in store.transcript(rid)] == [0, 1]
+
+    piece = store.next_failed_segment()
+    assert (piece["recording_id"], piece["idx"], piece["path"]) == (rid, 1, "/m/a.m4a")
+    store.save_segment(rid, 1, 30.0, 60.0, None, None)  # failed again
+    store.save_segment(rid, 1, 30.0, 60.0, None, None)  # third time: given up
+    assert store.next_failed_segment() is None
+    assert store.stats()["failed_segments"] == 1
+    assert store.stats()["current"] is None  # progress untouched, still done
+
+    # The service gives given-up pieces new tries; a success clears the mark.
+    assert store.retry_errors() == 1
+    assert store.next_failed_segment()["idx"] == 1
+    store.save_segment(rid, 1, 30.0, 60.0, "냉장고가 고장났어요", None)
+    assert store.stats()["failed_segments"] == 0
+    assert store.next_failed_segment() is None
+    assert [r["recording_id"] for r in store.search("냉장고")] == [rid]
+
+
+def test_failure_keeps_earlier_text_and_success_drops_old_fix(store):
+    rid = _done(store, "/m/a.m4a", "call", None, datetime(2026, 1, 1), ["직비 연결"])
+    store.set_refined(rid, "제목", [(0, "지그비 연결")])
+    store.save_segment(rid, 0, 0.0, 30.0, None, None)
+    seg = store.transcript(rid)[0]
+    assert (seg["text"], seg["text_fixed"], seg["failed"]) == ("직비 연결", "지그비 연결", 1)
+    store.save_segment(rid, 0, 0.0, 30.0, "지그비 연결", None)
+    seg = store.transcript(rid)[0]
+    assert (seg["text"], seg["text_fixed"], seg["failed"]) == ("지그비 연결", None, 0)
+
+
+def test_upgrade_marks_old_empty_lines_for_one_retry(tmp_path):
+    path = str(tmp_path / "notes.db")
+    store = db_mod.NoteDB(path)
+    rid = _done(store, "/m/a.m4a", "call", None, datetime(2026, 1, 1), ["말", ""])
+    store.close()
+    import sqlite3
+
+    conn = sqlite3.connect(path)
+    conn.execute("ALTER TABLE segments DROP COLUMN failed")
+    conn.commit()
+    conn.close()
+
+    store = db_mod.NoteDB(path)  # adds the column, marks the empty line
+    assert store.next_failed_segment()["idx"] == 1
+    store.save_segment(rid, 1, 30.0, 60.0, "", None)  # silence after all
+    assert store.next_failed_segment() is None
+    store.close()
+    store = db_mod.NoteDB(path)  # opening again does not mark it a second time
+    assert store.next_failed_segment() is None
     store.close()
 
 
