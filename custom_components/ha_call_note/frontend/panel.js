@@ -1190,4 +1190,6 @@ class HaCallNotePanel extends HTMLElement {
   }
 }
 
-customElements.define("ha-call-note-panel", HaCallNotePanel);
+// A tab that was open during an update loads the new file next to the old one:
+// keep the element it already has (a reload shows the new panel).
+if (!customElements.get("ha-call-note-panel")) customElements.define("ha-call-note-panel", HaCallNotePanel);
