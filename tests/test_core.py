@@ -147,7 +147,9 @@ def test_plan_empty():
 
 
 @pytest.fixture
-def store(tmp_path):
+def store(tmp_path, monkeypatch):
+    # The tests use one-syllable transcripts; do not take them for silence.
+    monkeypatch.setattr(db_mod, "EMPTY_CHARS", 0)
     store = db_mod.NoteDB(str(tmp_path / "sub" / "notes.db"))
     yield store
     store.close()
@@ -656,3 +658,84 @@ def test_playable_path_refuses_symlink_out(tmp_path):
     except OSError:
         pytest.skip("no symlink permission on this machine")
     assert scanner.playable_path(str(link), [str(watched)]) is None
+
+
+def test_importance_puts_worthless_recordings_away(store):
+    ad = _done(store, "/m/a.m4a", "call", None, datetime(2026, 5, 1), ["대출 상담 안내 전화입니다"])
+    work = _done(store, "/m/b.m4a", "call", "홍길동", datetime(2026, 5, 2), ["견적서 금요일까지 보내 드릴게요"])
+    starred = _done(store, "/m/c.m4a", "call", None, datetime(2026, 5, 3), ["보험 광고 전화입니다"])
+    store.set_mark(starred, starred=True)
+    store.set_refined(ad, "대출 광고", [], importance=1, category="ad")
+    store.set_refined(work, "견적 일정", [], importance=4, category="work")
+    store.set_refined(starred, "보험 광고", [], importance=1, category="ad")
+    ids = lambda rows: [r["id"] for r in rows]  # noqa: E731
+
+    # The lowest importance leaves the list and the search; a starred one stays.
+    assert ids(store.list_recordings()) == [starred, work]
+    assert ids(store.list_recordings(archived=True)) == [ad]
+    assert store.search("대출") == []
+    assert [h["recording_id"] for h in store.search("대출", archived=True)] == [ad]
+    assert ids(store.list_recordings(min_importance=4)) == [work]
+    assert store.stats()["archived"] == 1
+
+    # Taken back out by the owner: refining again does not put it away a second time.
+    store.set_mark(ad, archived=False)
+    store.set_refined(ad, "대출 광고", [], importance=1, category="ad")
+    assert ad in ids(store.list_recordings())
+    # The owner's own importance wins over the refine step's.
+    store.set_mark(work, importance=5)
+    store.set_refined(work, "견적 일정", [], importance=2)
+    rec = store.get_recording(work)
+    assert (rec["importance"], rec["importance_by"], rec["category"]) == (5, "user", "work")
+    store.set_mark(work, archived=True)
+    assert work not in ids(store.list_recordings())
+
+
+def test_nothing_said_is_put_away_without_refining(store, monkeypatch):
+    monkeypatch.setattr(db_mod, "EMPTY_CHARS", 8)
+    silent = _done(store, "/m/a.m4a", "call", None, datetime(2026, 5, 1), ["", "네"])
+    talk = _done(store, "/m/b.m4a", "call", None, datetime(2026, 5, 2), ["내일 오후 세 시에 뵙겠습니다"])
+    rec = store.get_recording(silent)
+    assert (rec["importance"], rec["category"], rec["archived"]) == (1, "empty", 1)
+    assert [r["id"] for r in store.refine_queue()["recordings"]] == [talk]
+    # A piece the engine could not understand is not silence.
+    rid = store.add_recording("/m/c.m4a", "c.m4a", 1, "call", None, datetime(2026, 5, 3))
+    store.set_plan(rid, 30.0, [(0.0, 30.0)])
+    store.save_segment(rid, 0, 0.0, 30.0, None, 100)
+    store.finish(rid)
+    assert store.get_recording(rid)["importance"] is None
+
+
+def test_unscored_queue_and_score(store):
+    old = _done(store, "/m/a.m4a", "call", None, datetime(2026, 5, 1), ["택배 문 앞에 두고 갑니다"])
+    store.set_refined(old, "택배 배송", [], summary="문 앞에 두고 갔다.")
+    assert store.refine_queue()["remaining"] == 0
+    queue = store.refine_queue(unscored=True)
+    assert queue["remaining"] == 1 and queue["recordings"][0]["summary"] == "문 앞에 두고 갔다."
+    assert store.set_importance(old, 2, "delivery")
+    assert store.refine_queue(unscored=True)["remaining"] == 0
+    assert store.get_recording(old)["category"] == "delivery"
+    assert not store.set_importance(9999, 3)
+
+
+def test_delete_audio_keeps_the_row(store, tmp_path):
+    watched = tmp_path / "rec"
+    watched.mkdir()
+    file = watched / "a.m4a"
+    file.write_bytes(b"12345")
+    rid = _done(store, str(file), "call", None, datetime(2026, 5, 1), ["광고 전화입니다 감사합니다"])
+    other = tmp_path / "keep.txt"
+    other.write_text("x")
+
+    assert scanner.delete_file(str(other), [str(watched)]) is None and other.exists()
+    assert scanner.delete_file(str(file), [str(watched)]) == 5 and not file.exists()
+    assert scanner.delete_file(str(file), [str(watched)]) == 0
+    assert store.mark_audio_deleted(rid)
+    assert store.get_recording(rid)["audio_deleted_at"]
+    assert len(store.transcript(rid)) == 1  # the text stays
+    assert store.deleted_paths() == {str(file)} and str(file) in store.known_paths()
+
+    store.set_mark(rid, archived=True)
+    assert store.archived_audio() == []  # nothing left to delete
+    assert store.mark_audio_deleted(rid, purge=True)
+    assert store.transcript(rid) == [] and store.stats()["audio_deleted"] == 1

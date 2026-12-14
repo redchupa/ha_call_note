@@ -43,7 +43,7 @@ from .const import (
 )
 from .db import NoteDB
 from .filename_parser import parse_filename
-from .scanner import scan_folders, sizes
+from .scanner import delete_file, scan_folders, sizes
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -126,6 +126,10 @@ class CallNoteEngine:
                 scan_folders, self.folders, AUDIO_EXTENSIONS
             )
             known = await self.hass.async_add_executor_job(self.db.known_paths)
+            # A sync app may upload a file again that the owner deleted here.
+            gone = await self.hass.async_add_executor_job(self.db.deleted_paths)
+            for path in gone.intersection(found):
+                await self.hass.async_add_executor_job(delete_file, path, self.folders)
             new = {p: f for p, f in found.items() if p not in known}
             if not new:
                 return 0

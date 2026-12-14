@@ -12,7 +12,9 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from .const import CONF_TODO_ENTITY, DOMAIN, SIGNAL_UPDATED
+from .const import CONF_FOLDERS, CONF_TODO_ENTITY, DOMAIN, SIGNAL_UPDATED
+from .db import CATEGORIES
+from .scanner import delete_file
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,6 +33,9 @@ def async_register(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_replace_in_recording)
     websocket_api.async_register_command(hass, ws_glossary_suggestions)
     websocket_api.async_register_command(hass, ws_set_mark)
+    websocket_api.async_register_command(hass, ws_delete_audio)
+    websocket_api.async_register_command(hass, ws_set_importance)
+    websocket_api.async_register_command(hass, ws_delete_archived_audio)
     websocket_api.async_register_command(hass, ws_glossary_list)
     websocket_api.async_register_command(hass, ws_glossary_set)
     websocket_api.async_register_command(hass, ws_glossary_delete)
@@ -46,6 +51,7 @@ def _date(value: Any) -> date:
 
 _KIND = vol.In(["call", "voice", "other"])
 _WHO = vol.All(str, vol.Length(min=1, max=200))
+_IMPORTANCE = vol.All(int, vol.Range(min=1, max=5))
 
 
 def _db(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg_id: int):
@@ -77,6 +83,8 @@ async def ws_stats(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
         vol.Optional("name"): vol.All(str, vol.Length(max=100)),
         vol.Optional("who"): _WHO,
         vol.Optional("starred", default=False): bool,
+        vol.Optional("archived", default=False): bool,
+        vol.Optional("min_importance"): _IMPORTANCE,
     }
 )
 @websocket_api.async_response
@@ -93,6 +101,8 @@ async def ws_list(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
         msg.get("name"),
         msg.get("who"),
         msg["starred"],
+        msg["archived"],
+        msg.get("min_importance"),
     )
     connection.send_result(msg["id"], {"recordings": rows})
 
@@ -108,6 +118,8 @@ async def ws_list(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
         vol.Optional("date_to"): _date,
         vol.Optional("who"): _WHO,
         vol.Optional("starred", default=False): bool,
+        vol.Optional("archived", default=False): bool,
+        vol.Optional("min_importance"): _IMPORTANCE,
     }
 )
 @websocket_api.async_response
@@ -123,6 +135,8 @@ async def ws_search(hass: HomeAssistant, connection: websocket_api.ActiveConnect
         msg.get("date_to"),
         msg.get("who"),
         msg["starred"],
+        msg["archived"],
+        msg.get("min_importance"),
     )
     connection.send_result(msg["id"], {"hits": hits})
 
@@ -155,13 +169,38 @@ async def ws_transcript(hass: HomeAssistant, connection: websocket_api.ActiveCon
     {
         vol.Required("type"): f"{DOMAIN}/refine_queue",
         vol.Optional("limit", default=20): vol.All(int, vol.Range(min=1, max=200)),
+        vol.Optional("unscored", default=False): bool,
     }
 )
 @websocket_api.async_response
 async def ws_refine_queue(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     if (db := _db(hass, connection, msg["id"])) is None:
         return
-    connection.send_result(msg["id"], await hass.async_add_executor_job(db.refine_queue, msg["limit"]))
+    connection.send_result(msg["id"], await hass.async_add_executor_job(db.refine_queue, msg["limit"], msg["unscored"]))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/set_importance",
+        vol.Required("recording_id"): int,
+        vol.Required("importance"): _IMPORTANCE,
+        vol.Optional("category"): vol.In(CATEGORIES),
+    }
+)
+@websocket_api.async_response
+async def ws_set_importance(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """How much a recording is worth keeping, decided by the refine step."""
+    if (db := _db(hass, connection, msg["id"])) is None:
+        return
+    ok = await hass.async_add_executor_job(
+        db.set_importance, msg["recording_id"], msg["importance"], msg.get("category")
+    )
+    if not ok:
+        connection.send_error(msg["id"], "not_found", "Unknown recording")
+        return
+    async_dispatcher_send(hass, SIGNAL_UPDATED)
+    connection.send_result(msg["id"], {})
 
 
 @websocket_api.require_admin
@@ -186,6 +225,8 @@ async def ws_refine_queue(hass: HomeAssistant, connection: websocket_api.ActiveC
         vol.Optional("passes"): vol.All(int, vol.Range(min=0, max=10)),
         vol.Optional("summary"): vol.All(str, vol.Length(max=2000)),
         vol.Optional("todos"): vol.All([vol.All(str, vol.Length(max=500))], vol.Length(max=30)),
+        vol.Optional("importance"): _IMPORTANCE,
+        vol.Optional("category"): vol.In(CATEGORIES),
     }
 )
 @websocket_api.async_response
@@ -202,6 +243,8 @@ async def ws_set_refined(hass: HomeAssistant, connection: websocket_api.ActiveCo
         msg.get("passes"),
         msg.get("summary"),
         msg.get("todos"),
+        msg.get("importance"),
+        msg.get("category"),
     )
     if count is None or before is None:
         connection.send_error(msg["id"], "not_found", "Unknown recording")
@@ -267,6 +310,8 @@ async def ws_people(hass: HomeAssistant, connection: websocket_api.ActiveConnect
         vol.Required("recording_id"): int,
         vol.Optional("starred"): bool,
         vol.Optional("note"): vol.All(str, vol.Length(max=4000)),
+        vol.Optional("importance"): vol.All(int, vol.Range(min=0, max=5)),  # 0 clears
+        vol.Optional("archived"): bool,
     }
 )
 @websocket_api.async_response
@@ -274,12 +319,88 @@ async def ws_set_mark(hass: HomeAssistant, connection: websocket_api.ActiveConne
     if (db := _db(hass, connection, msg["id"])) is None:
         return
     ok = await hass.async_add_executor_job(
-        db.set_mark, msg["recording_id"], msg.get("starred"), msg.get("note")
+        db.set_mark,
+        msg["recording_id"],
+        msg.get("starred"),
+        msg.get("note"),
+        msg.get("importance"),
+        msg.get("archived"),
     )
     if not ok:
         connection.send_error(msg["id"], "not_found", "Unknown recording")
         return
     connection.send_result(msg["id"], {})
+
+
+# ---- audio files the owner does not want to keep ----------------------------
+
+
+def _folders(hass: HomeAssistant) -> list[str]:
+    from .engine import parse_folders
+
+    entry = hass.config_entries.async_loaded_entries(DOMAIN)[0]
+    return parse_folders({**entry.data, **entry.options}[CONF_FOLDERS])
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/delete_audio",
+        vol.Required("recording_id"): int,
+        # True also throws away the transcript, summary and memo
+        vol.Optional("purge", default=False): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_delete_audio(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Delete the audio file of one recording. Only ever done on the owner's click."""
+    if (db := _db(hass, connection, msg["id"])) is None:
+        return
+    rec = await hass.async_add_executor_job(db.get_recording, msg["recording_id"])
+    if rec is None:
+        connection.send_error(msg["id"], "not_found", "Unknown recording")
+        return
+    freed = await hass.async_add_executor_job(delete_file, rec["path"], _folders(hass))
+    if freed is None:
+        connection.send_error(msg["id"], "not_deleted", "The audio file could not be deleted")
+        return
+    await hass.async_add_executor_job(db.mark_audio_deleted, rec["id"], msg["purge"])
+    _LOGGER.info("Deleted the audio file of recording %d on the owner's request", rec["id"])
+    async_dispatcher_send(hass, SIGNAL_UPDATED)
+    connection.send_result(msg["id"], {"freed_bytes": freed})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/delete_archived_audio",
+        # False only counts what would be deleted
+        vol.Optional("confirm", default=False): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_delete_archived_audio(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Delete the audio files of every recording that was put away (starred ones stay)."""
+    if (db := _db(hass, connection, msg["id"])) is None:
+        return
+    rows = await hass.async_add_executor_job(db.archived_audio)
+    if not msg["confirm"]:
+        connection.send_result(
+            msg["id"], {"count": len(rows), "bytes": sum(r["size"] or 0 for r in rows), "deleted": False}
+        )
+        return
+    folders = _folders(hass)
+    count = freed_total = 0
+    for row in rows:
+        freed = await hass.async_add_executor_job(delete_file, row["path"], folders)
+        if freed is None:
+            continue
+        await hass.async_add_executor_job(db.mark_audio_deleted, row["id"])
+        count += 1
+        freed_total += freed
+    _LOGGER.info("Deleted %d audio files of put-away recordings on the owner's request", count)
+    async_dispatcher_send(hass, SIGNAL_UPDATED)
+    connection.send_result(msg["id"], {"count": count, "bytes": freed_total, "deleted": True})
 
 
 # ---- word list: words the STT engine keeps getting wrong ---------------------

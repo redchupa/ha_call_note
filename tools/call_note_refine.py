@@ -109,7 +109,22 @@ def source_path(rec_id: int) -> Path:
     return WORK_DIR / f"recording_{rec_id}.txt"
 
 
+CATEGORIES = ("work", "personal", "family", "service", "delivery", "ad", "spam", "empty", "other")
+
+
 async def cmd_queue(ha: HomeAssistant, args: argparse.Namespace) -> None:
+    if args.unscored:
+        # Refined before importance existed: title and summary are enough to score them.
+        res = await ha.call("refine_queue", limit=args.limit, unscored=True)
+        print(f"without importance: {res['remaining']}")
+        print("id\tstarted\tlength\tother party\ttitle\tsummary")
+        for r in res["recordings"]:
+            summary = " ".join((r.get("summary") or "").split())
+            print(
+                f"{r['id']}\t{r['started_at']}\t{clock(r['duration'] or 0)}\t{r.get('who') or '-'}"
+                f"\t{r.get('title') or ''}\t{summary}"
+            )
+        return
     res = await ha.call("refine_queue", limit=args.limit)
     print(f"waiting: {res['remaining']}")
     print("id\tstarted\tlength\tsegments\tchars\tkind")
@@ -170,6 +185,10 @@ def read_answer(path: Path) -> dict[str, Any]:
     todos = [t for t in todos if t][:MAX_TODOS]
     if todos:
         answer["todos"] = todos
+    if data.get("importance") is not None:
+        answer["importance"] = max(1, min(5, int(data["importance"])))
+    if data.get("category") in CATEGORIES:
+        answer["category"] = data["category"]
     return answer
 
 
@@ -181,11 +200,20 @@ async def cmd_push(ha: HomeAssistant, args: argparse.Namespace) -> None:
         f"stored: title + {res['corrected_segments']} corrected lines"
         f" + summary {'yes' if answer.get('summary') else 'no'}"
         f" + {len(answer.get('todos', []))} to-dos ({res.get('todos_added', 0)} sent to the to-do list)"
+        f" + importance {answer.get('importance', '-')} ({answer.get('category', '-')})"
     )
     if not args.keep:
         # Transcripts are private: do not leave copies lying around on this PC.
         path.unlink(missing_ok=True)
         source_path(args.id).unlink(missing_ok=True)
+
+
+async def cmd_score(ha: HomeAssistant, args: argparse.Namespace) -> None:
+    msg: dict[str, Any] = {"recording_id": args.id, "importance": args.importance}
+    if args.category:
+        msg["category"] = args.category
+    await ha.call("set_importance", **msg)
+    print(f"scored: {args.id} -> {args.importance} ({args.category or '-'})")
 
 
 async def cmd_clear(ha: HomeAssistant, args: argparse.Namespace) -> None:
@@ -201,6 +229,11 @@ async def main() -> None:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("queue")
     p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--unscored", action="store_true", help="recordings with a title but no importance")
+    p = sub.add_parser("score", help="set only the importance of a recording that has its title")
+    p.add_argument("id", type=int)
+    p.add_argument("importance", type=int, choices=range(1, 6))
+    p.add_argument("category", nargs="?", choices=CATEGORIES)
     p = sub.add_parser("source")
     p.add_argument("id", type=int)
     p.add_argument("--out")
@@ -214,7 +247,7 @@ async def main() -> None:
 
     url, token = connection(args.env)
     async with HomeAssistant(url, token) as ha:
-        await {"queue": cmd_queue, "source": cmd_source, "push": cmd_push, "clear": cmd_clear}[args.cmd](ha, args)
+        await {"queue": cmd_queue, "source": cmd_source, "push": cmd_push, "clear": cmd_clear, "score": cmd_score}[args.cmd](ha, args)
 
 
 if __name__ == "__main__":

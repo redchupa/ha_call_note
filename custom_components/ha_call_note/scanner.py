@@ -43,6 +43,22 @@ def scan_folders(folders: list[str], extensions: tuple[str, ...]) -> dict[str, F
     return found
 
 
+def delete_file(path: str, folders: list[str]) -> int | None:
+    """Delete one audio file inside a watched folder. Returns the bytes freed,
+    0 when the file was already gone, None when it may not or could not be deleted."""
+    if not os.path.lexists(path):
+        return 0
+    real = playable_path(path, folders)
+    if real is None:
+        return None
+    try:
+        size = os.stat(real).st_size
+        os.remove(real)
+    except OSError:
+        return None
+    return size
+
+
 def sizes(paths: list[str]) -> dict[str, int]:
     """Current size of each path (missing files are left out)."""
     result: dict[str, int] = {}
