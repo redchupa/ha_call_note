@@ -300,6 +300,12 @@ button.icon.on { color: #f5b301; }
 .gl-row span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .gl-row button.icon { width: 30px; height: 30px; }
 .gl-msg { font-size: 12px; color: var(--cn-text2); min-height: 16px; margin-bottom: 4px; }
+.gl-row small { color: var(--cn-text2); }
+.menu h3.sub { margin-top: 12px; }
+.rep { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 8px 14px 0; }
+.rep input { flex: 1; min-width: 90px; font: inherit; color: var(--cn-text); background: transparent; border: 1px solid var(--cn-divider);
+  border-radius: 8px; padding: 6px 8px; }
+.rep .gl-msg { flex-basis: 100%; margin: 0; }
 .placeholder { display: flex; align-items: center; justify-content: center; height: 100%; color: var(--cn-text2); text-align: center; padding: 24px; line-height: 1.6; }
 `;
 
@@ -523,6 +529,10 @@ class HaCallNotePanel extends HTMLElement {
       ev.stopPropagation();
       const b = ev.target.closest("button");
       if (b?.id === "glAdd") this._glossarySave();
+      else if (b?.dataset.sug !== undefined) {
+        const sug = this._suggestions?.[Number(b.dataset.sug)];
+        if (sug) this._glossaryAdd(sug.wrong, sug.right);
+      }
       else if (b?.dataset.del !== undefined) this._glossaryDelete(this._glossary[Number(b.dataset.del)]?.wrong);
     });
     this._$("glossMenu").addEventListener("keydown", (ev) => {
@@ -590,6 +600,7 @@ class HaCallNotePanel extends HTMLElement {
       if (s.pending) parts.push(`대기 ${s.pending.toLocaleString()}`);
       if (s.error) parts.push(`오류 ${s.error.toLocaleString()}`);
       if (s.failed_segments) parts.push(`못 알아들은 곳 ${s.failed_segments.toLocaleString()}`);
+      if (s.last_backup) parts.push(`백업 ${s.last_backup.slice(5).replace("-", "/")}`);
       this._$("stats").textContent = parts.join(" · ");
     } catch (_err) {
       /* stats are decoration; the list shows the real error */
@@ -664,6 +675,18 @@ class HaCallNotePanel extends HTMLElement {
       menu.innerHTML = `<div class="err">사전을 불러오지 못했어요: ${esc(err.message || err)}</div>`;
       return;
     }
+    try {
+      this._suggestions = (await this._ws({ type: `${DOMAIN}/glossary_suggestions` })).suggestions;
+    } catch (_err) {
+      this._suggestions = [];
+    }
+    const sugRows = this._suggestions
+      .map(
+        (e, i) => `<div class="gl-row"><span>${esc(e.wrong)} → <b>${esc(e.right)}</b><br>
+          <small>${e.count}번 고침${e.other_lines ? ` · 아직 안 고친 ${e.other_lines.toLocaleString()}줄에 더 있어요` : ""}</small></span>
+          <button class="chip" data-sug="${i}">추가</button></div>`,
+      )
+      .join("");
     const rows = this._glossary
       .map(
         (e, i) => `<div class="gl-row"><span>${esc(e.wrong)} → <b>${esc(e.right)}</b></span>
@@ -674,7 +697,8 @@ class HaCallNotePanel extends HTMLElement {
       <div class="gl-form"><input id="glWrong" placeholder="잘못 적힌 말" maxlength="100"><span>→</span><input id="glRight" placeholder="바른 말" maxlength="100">
         <button class="chip" id="glAdd">추가</button></div>
       <div class="gl-msg" id="glMsg">${esc(message)}</div>
-      ${rows || `<div class="gl-msg">아직 등록한 단어가 없어요. 받아쓰기가 늘 똑같이 틀리는 말을 넣어 두면 대본에서 바로 고쳐 보여 줘요. 원문은 그대로 남아요.</div>`}`;
+      ${rows || `<div class="gl-msg">아직 등록한 단어가 없어요. 받아쓰기가 늘 똑같이 틀리는 말을 넣어 두면 대본에서 바로 고쳐 보여 줘요. 원문은 그대로 남아요.</div>`}
+      ${sugRows ? `<h3 class="sub">추천 — 고친 내용에서 찾았어요</h3><div class="gl-msg">같은 식으로 두 번 넘게 고친 말이에요. 평소에도 쓰는 말이면 넣지 마세요.</div>${sugRows}` : ""}`;
   }
 
   async _glossarySave() {
@@ -687,6 +711,17 @@ class HaCallNotePanel extends HTMLElement {
       this._afterGlossary();
     } catch (_err) {
       this._$("glMsg").textContent = "잘못 적힌 말은 두 글자 이상이고, 바른 말과 달라야 해요.";
+    }
+  }
+
+  async _glossaryAdd(wrong, right) {
+    try {
+      const res = await this._ws({ type: `${DOMAIN}/glossary_set`, wrong, right });
+      await this._renderGlossary(`${res.changed_lines.toLocaleString()}줄에 적용했어요.`);
+      this._afterGlossary();
+    } catch (_err) {
+      const m = this._$("glMsg");
+      if (m) m.textContent = "사전에 넣지 못했어요.";
     }
   }
 
@@ -931,6 +966,10 @@ class HaCallNotePanel extends HTMLElement {
         : rec.status === "error"
           ? `<div class="warn err">변환 중 오류가 난 녹음이에요. 들을 수는 있어요.</div>`
           : `<div class="warn">아직 변환 중이에요 (${Math.floor(rec.progress || 0)}%). 지금까지 된 부분만 보여요.</div>`;
+    const waiting =
+      rec.status === "done" && !rec.refined_at
+        ? `<div class="warn">제목·요약·교정을 기다리는 중이에요. 자동 다듬기가 최신 녹음부터 차례로 처리해요.</div>`
+        : "";
     const refined = rec.refined_at
       ? `<span class="badge ok" title="다듬은 날짜 ${esc(rec.refined_at)}">다듬음 · 교정 ${fixedCount}곳</span>`
       : "";
@@ -944,9 +983,15 @@ class HaCallNotePanel extends HTMLElement {
             ${rec.title ? `<div class="title">${esc(rec.title)}</div>` : ""}
             <div class="meta">${esc(KIND_LABEL[rec.kind] || "")} · ${fmtDate(rec.started_at)}${rec.duration ? ` · ${fmtDuration(rec.duration)}` : ""} ${refined}</div>
             <div class="meta" title="파일 이름">${esc(rec.name || "")}</div></div>
+          <button class="icon" id="repBtn" title="이 녹음에서 찾아 바꾸기"><ha-icon icon="mdi:find-replace"></ha-icon></button>
+          <button class="icon" id="copyBtn" title="요약과 대본을 글로 복사"><ha-icon icon="mdi:content-copy"></ha-icon></button>
+          <button class="icon" id="dlBtn" title="요약과 대본을 글 파일로 받기"><ha-icon icon="mdi:download"></ha-icon></button>
           <button class="icon${rec.starred ? " on" : ""}" id="starBtn" title="별표"><ha-icon icon="mdi:${rec.starred ? "star" : "star-outline"}"></ha-icon></button>
         </div>
         ${unfinished}
+        ${waiting}
+        <div class="rep" id="repRow" hidden><input id="repFind" placeholder="찾을 말" maxlength="100"><span>→</span><input id="repTo" placeholder="바꿀 말" maxlength="100">
+          <button class="chip" id="repGo">이 녹음에서 모두 바꾸기</button><div class="gl-msg" id="repMsg">보이는 대본에서 찾아 직접 고친 것으로 저장해요. 원문은 남아요.</div></div>
         ${rec.summary ? `<div class="sum"><div class="label">요약</div>${esc(rec.summary).replace(/\n/g, "<br>")}</div>` : ""}
         ${(rec.todos || []).length ? `<div class="sum"><div class="label">할 일</div><ul>${rec.todos.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></div>` : ""}
         <div class="memo"><textarea id="memo" rows="1" maxlength="2000" placeholder="내 메모 (칸을 벗어나면 저장돼요)">${esc(rec.note || "")}</textarea></div>
@@ -970,7 +1015,11 @@ class HaCallNotePanel extends HTMLElement {
 
     const audio = detailEl.querySelector("#audio");
     this._nowIdx = -1;
-    audio.addEventListener("timeupdate", () => this._onTime(audio.currentTime));
+    audio.addEventListener("timeupdate", () => {
+      // "반복 듣기" in the line editor: stay inside that line.
+      if (this._loop && audio.currentTime >= this._loop.end) audio.currentTime = this._loop.start;
+      this._onTime(audio.currentTime);
+    });
     audio.addEventListener(
       "error",
       () => {
@@ -988,6 +1037,14 @@ class HaCallNotePanel extends HTMLElement {
 
     detailEl.querySelector("#back").addEventListener("click", () => this._closeDetail());
     detailEl.querySelector("#starBtn").addEventListener("click", () => this._toggleStar());
+    detailEl.querySelector("#copyBtn").addEventListener("click", (ev) => this._copyExport(ev.currentTarget));
+    detailEl.querySelector("#dlBtn").addEventListener("click", () => this._downloadExport());
+    detailEl.querySelector("#repBtn").addEventListener("click", () => {
+      const row = this._$("repRow");
+      row.hidden = !row.hidden;
+      if (!row.hidden) this._$("repFind").focus();
+    });
+    detailEl.querySelector("#repGo").addEventListener("click", () => this._replaceAll());
     detailEl.querySelector("#memo").addEventListener("change", (ev) => this._saveMemo(ev.target.value));
     detailEl.querySelector(".controls").addEventListener("click", (ev) => {
       const b = ev.target.closest("button");
@@ -1019,6 +1076,8 @@ class HaCallNotePanel extends HTMLElement {
         const act = ev.target.closest("[data-act]")?.dataset.act;
         const idx = Number(line.dataset.idx);
         if (act === "save") this._saveLine(idx, line.querySelector("textarea").value);
+        else if (act === "next") this._saveLine(idx, line.querySelector("textarea").value, true);
+        else if (act === "loop") this._toggleLoop(line, ev.target.closest("[data-act]"));
         else if (act === "revert") this._saveLine(idx, null);
         else if (act === "cancel") this._renderLines();
         else if (act === "listen") this._seek(Number(line.dataset.start), true);
@@ -1030,6 +1089,10 @@ class HaCallNotePanel extends HTMLElement {
       const line = ev.target.closest(".line.editing");
       if (!line) return;
       if (ev.key === "Escape") this._renderLines();
+      if (ev.key === "Tab" && !ev.shiftKey && ev.target.tagName === "TEXTAREA") {
+        ev.preventDefault();
+        this._saveLine(Number(line.dataset.idx), ev.target.value, true);
+      }
       if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) this._saveLine(Number(line.dataset.idx), ev.target.value);
     });
     this._renderLines();
@@ -1037,6 +1100,7 @@ class HaCallNotePanel extends HTMLElement {
   }
 
   _renderLines() {
+    this._loop = null; // an open line editor (and its loop) is closed by redrawing
     const { segments, keyword, focusIdx } = this._detail;
     const linesEl = this._$("lines");
     if (!linesEl) return;
@@ -1075,6 +1139,83 @@ class HaCallNotePanel extends HTMLElement {
     this._nowIdx = -1;
   }
 
+  // ---- replace in this recording, export --------------------------------
+
+  async _replaceAll() {
+    const d = this._detail;
+    const find = this._$("repFind").value.trim();
+    const to = this._$("repTo").value.trim();
+    const msg = this._$("repMsg");
+    if (!d || !find) return;
+    try {
+      const res = await this._ws({ type: `${DOMAIN}/replace_in_recording`, recording_id: d.rec.id, find, replace: to });
+      const data = await this._ws({ type: `${DOMAIN}/transcript`, recording_id: d.rec.id });
+      d.segments = data.segments;
+      this._renderLines();
+      this._onTime(this._$("audio")?.currentTime || 0);
+      msg.textContent = res.changed_lines ? `${res.changed_lines.toLocaleString()}줄을 바꿨어요.` : "그 말이 나온 줄이 없어요.";
+    } catch (err) {
+      msg.textContent = `바꾸지 못했어요: ${err.message || err}`;
+    }
+  }
+
+  _exportText() {
+    const { rec, segments } = this._detail;
+    const out = [who(rec), `${KIND_LABEL[rec.kind] || ""} · ${fmtDate(rec.started_at)}${rec.duration ? ` · ${fmtDuration(rec.duration)}` : ""}`];
+    if (rec.title) out.push(`제목: ${rec.title}`);
+    if (rec.summary) out.push("", "[요약]", rec.summary);
+    if ((rec.todos || []).length) out.push("", "[할 일]", ...rec.todos.map((t) => `- ${t}`));
+    if (rec.note) out.push("", "[메모]", rec.note);
+    out.push("", "[대본]");
+    for (const s of segments) {
+      if (!this._prefs.raw && s.text_fixed === "") continue;
+      const text = this._lineText(s);
+      if (text) out.push(`${fmtTime(s.start_s)}  ${text}`);
+    }
+    return out.join("\n");
+  }
+
+  async _copyExport(button) {
+    const text = this._exportText();
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch (_err) {
+      // No clipboard API on plain http: fall back to a hidden text box.
+      const box = document.createElement("textarea");
+      box.value = text;
+      box.style.cssText = "position:fixed;opacity:0";
+      this.shadowRoot.appendChild(box);
+      box.select();
+      try {
+        ok = document.execCommand("copy");
+      } catch (_err2) {
+        ok = false;
+      }
+      box.remove();
+    }
+    button.title = ok ? "복사했어요" : "복사하지 못했어요. 파일로 받아 주세요.";
+    button.classList.toggle("on", ok);
+    setTimeout(() => {
+      button.classList.remove("on");
+      button.title = "요약과 대본을 글로 복사";
+    }, 2000);
+  }
+
+  _downloadExport() {
+    const { rec } = this._detail;
+    const name = `통화노트_${String(rec.started_at || "").slice(0, 10)}_${who(rec)}`.replace(/[\\/:*?"<>|\s]+/g, "_");
+    const url = URL.createObjectURL(new Blob(["\ufeff" + this._exportText()], { type: "text/plain;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${name}.txt`;
+    this.shadowRoot.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   // ---- fixing a line by hand -------------------------------------------
 
   _editLine(idx) {
@@ -1092,10 +1233,12 @@ class HaCallNotePanel extends HTMLElement {
         ${seg.text ? `<div class="raw">받아쓰기 원문: ${esc(seg.text)}</div>` : ""}
         <div class="btns">
           <button class="chip on" data-act="save">저장</button>
+          <button class="chip" data-act="next" title="저장하고 바로 다음 줄을 고쳐요 (Tab)">저장 후 다음 줄</button>
           <button class="chip" data-act="cancel">취소</button>
+          <button class="chip" data-act="loop" title="이 줄만 되풀이해서 들어요">반복 듣기</button>
           <button class="chip" data-act="listen" title="이 줄을 처음부터 다시 듣기">▶ 다시 듣기</button>
           ${seg.text_fixed != null ? `<button class="chip" data-act="revert" title="고친 내용을 버리고 받아쓰기 원문으로">원문으로</button>` : ""}
-          <span class="hint" id="edMsg">Ctrl+Enter 저장 · Esc 취소</span>
+          <span class="hint" id="edMsg">Ctrl+Enter 저장 · Tab 저장 후 다음 · Esc 취소</span>
         </div>
       </div>`;
     const area = target.querySelector("textarea");
@@ -1103,7 +1246,22 @@ class HaCallNotePanel extends HTMLElement {
     area.setSelectionRange(area.value.length, area.value.length);
   }
 
-  async _saveLine(idx, text) {
+  _toggleLoop(line, button) {
+    const audio = this._$("audio");
+    if (this._loop) {
+      this._loop = null;
+      button.classList.remove("on");
+      return;
+    }
+    const start = Math.max(0, Number(line.dataset.start) - LEAD_IN);
+    const seg = this._detail.segments.find((s) => s.idx === Number(line.dataset.idx));
+    this._loop = { start, end: seg.end_s };
+    button.classList.add("on");
+    this._seek(start, true);
+    if (audio && audio.currentTime >= seg.end_s) audio.currentTime = start;
+  }
+
+  async _saveLine(idx, text, next = false) {
     const d = this._detail;
     const seg = d?.segments.find((s) => s.idx === idx);
     if (!seg) return;
@@ -1114,6 +1272,14 @@ class HaCallNotePanel extends HTMLElement {
       seg.text_fixed = res.text_fixed;
       seg.fixed_by = res.fixed_by;
       this._renderLines();
+      if (next) {
+        const following = d.segments.find((s) => s.idx > idx && s.text_fixed !== "");
+        if (following) {
+          this._editLine(following.idx);
+          this._seek(following.start_s - LEAD_IN, true);
+          return;
+        }
+      }
       this._onTime(this._$("audio")?.currentTime || 0);
     } catch (err) {
       const m = this._$("edMsg");

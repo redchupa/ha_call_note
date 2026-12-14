@@ -30,6 +30,10 @@
   - **상대별 모아 보기**: "상대별"을 누르면 누구와 몇 번, 언제 마지막으로, 모두 얼마나 통화했는지 보이고, 한 명을 누르면 그 사람 녹음만 봅니다.
   - **별표와 메모**: 중요한 녹음에 별표를 붙여 따로 모아 보고, 녹음마다 내 메모를 적어 둘 수 있습니다.
   - **직접 고치기**: 대본 줄 옆의 연필을 누르면 그 줄을 들으면서 직접 고칠 수 있습니다. 직접 고친 줄은 사전이나 Claude 다듬기가 덮어쓰지 않고, 고친 말로 검색됩니다. 원문은 그대로 남아 "원문으로"를 누르면 되돌아갑니다.
+  - **편집 편의**: 편집 중인 줄만 반복해서 듣기, 저장하고 바로 다음 줄로 넘어가기(Tab), 한 녹음 안에서 찾아 바꾸기.
+  - **내보내기**: 녹음 하나의 제목·요약·할 일·메모·대본을 글로 복사하거나 글 파일로 받습니다.
+  - **사전 추천**: 같은 식으로 두 번 넘게 고친 말을 찾아 단어 사전에 넣을 후보로 보여 줍니다.
+  - **자동 백업**: 제목·교정·메모·사전이 든 DB를 하루 한 번 `backups` 폴더에 복사하고 최근 7개를 남깁니다.
   - **자주 틀리는 단어 사전**: 받아쓰기가 늘 똑같이 틀리는 말(예: 직비 → 지그비)을 등록하면 대본에서 바로 고쳐 보여 주고, 바른 말로도 검색됩니다. 원문은 그대로 남고, 사전에서 지우면 되돌아갑니다.
   - **테마**: HA 테마를 따르거나 라이트·다크·종이·숲·밤하늘·고대비 중에 고를 수 있고, 글자 크기도 4단계로 바꿉니다. 고른 값은 그 브라우저에 기억됩니다.
 - **Claude로 다듬기 (선택)**
@@ -167,6 +171,7 @@ LLM에게 받아쓰기를 고치게 하면 들리지 않은 말을 지어내는 
 - Search with several words, a per-person view, stars and memos, and a word list that fixes words the STT engine keeps getting wrong (raw text is kept).
 - The optional Claude step also writes a short summary and to-dos, which can go to a `todo` entity.
 - Fix any line by hand in the panel (raw text is kept; your edits are never overwritten). The newest recording always goes first, even when it arrives while an older one is half done.
+- Word-list candidates from repeated corrections, find and replace inside one recording, loop a line while editing, export a recording as text, and a daily backup of the database (newest 7 kept).
 - Pieces the STT engine fails on are marked, shown in the panel, and retried when the queue is empty. Cuts fall on a short breath when no longer pause is near, so words are rarely split.
 - File names follow Samsung's defaults (`통화 <name>_YYMMDD_HHMMSS.m4a` for calls, `음성 YYMMDD_HHMMSS.m4a` for voice notes); anything else is listed as "other" with the file time.
 

@@ -110,6 +110,12 @@ class CallNoteEngine:
                 await self.async_scan()
             except Exception:  # keep the loop alive whatever one scan does
                 _LOGGER.exception("Folder scan failed")
+            try:
+                # Once a day: a copy of the database (titles, corrections, memos).
+                if await self.hass.async_add_executor_job(self.db.backup):
+                    _LOGGER.info("Wrote today's backup of the notes database")
+            except Exception:
+                _LOGGER.exception("Backup of the notes database failed")
             await asyncio.sleep(self.scan_interval)
 
     async def async_scan(self) -> int:

@@ -28,6 +28,8 @@ def async_register(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_clear_refined)
     websocket_api.async_register_command(hass, ws_people)
     websocket_api.async_register_command(hass, ws_edit_segment)
+    websocket_api.async_register_command(hass, ws_replace_in_recording)
+    websocket_api.async_register_command(hass, ws_glossary_suggestions)
     websocket_api.async_register_command(hass, ws_set_mark)
     websocket_api.async_register_command(hass, ws_glossary_list)
     websocket_api.async_register_command(hass, ws_glossary_set)
@@ -352,3 +354,33 @@ async def ws_edit_segment(hass: HomeAssistant, connection: websocket_api.ActiveC
         connection.send_error(msg["id"], "not_found", "Unknown line")
         return
     connection.send_result(msg["id"], line)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/replace_in_recording",
+        vol.Required("recording_id"): int,
+        vol.Required("find"): vol.All(str, vol.Length(min=1, max=100)),
+        vol.Required("replace"): vol.All(str, vol.Length(max=100)),
+    }
+)
+@websocket_api.async_response
+async def ws_replace_in_recording(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    if (db := _db(hass, connection, msg["id"])) is None:
+        return
+    changed = await hass.async_add_executor_job(
+        db.replace_in_recording, msg["recording_id"], msg["find"], msg["replace"]
+    )
+    connection.send_result(msg["id"], {"changed_lines": changed})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/glossary_suggestions"})
+@websocket_api.async_response
+async def ws_glossary_suggestions(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    if (db := _db(hass, connection, msg["id"])) is None:
+        return
+    connection.send_result(
+        msg["id"], {"suggestions": await hass.async_add_executor_job(db.glossary_suggestions)}
+    )

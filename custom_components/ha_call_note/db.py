@@ -6,7 +6,9 @@ Pure module: no Home Assistant imports.
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import date, datetime, timedelta
+import difflib
 import json
 import os
 import re
@@ -82,6 +84,9 @@ MAX_TODOS = 10
 MAX_TODO = 200
 MAX_NOTE = 2000
 MAX_EDIT = 4000
+BACKUPS_KEPT = 7
+MIN_SUGGESTION_WORD = 3  # shorter words are too often real words
+_BACKUP_NAME = re.compile(r"notes-\d{8}\.db")
 MIN_GLOSSARY_WORD = 2  # a one-letter entry would rewrite half of every transcript
 # A failed piece is tried again this many times in all before it is left alone.
 MAX_SEGMENT_TRIES = 3
@@ -117,6 +122,7 @@ class NoteDB:
     def __init__(self, path: str) -> None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self._lock = threading.Lock()
+        self.backup_dir = os.path.join(os.path.dirname(path), "backups")
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
@@ -426,6 +432,7 @@ class NoteDB:
             "error": counts.get(STATUS_ERROR, 0),
             "refined": int(refined),
             "failed_segments": int(failed),
+            "last_backup": self.last_backup(),
             "current": dict(current) if current else None,
             "last": dict(last) if last else None,
         }
@@ -682,6 +689,111 @@ class NoteDB:
             )
             self._conn.commit()
         return {"idx": idx, "text_fixed": fixed, "fixed_by": by}
+
+    def replace_in_recording(self, rec_id: int, find: str, replace: str) -> int:
+        """Replace a word in every shown line of one recording, as the owner's edits."""
+        find = find.strip()
+        replace = " ".join(replace.split())
+        if not find or find == replace:
+            return 0
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT idx, text, text_fixed FROM segments WHERE recording_id = ?", (rec_id,)
+            ).fetchall()
+            changed = 0
+            for row in rows:
+                if row["text_fixed"] == "":
+                    continue  # a hidden line stays hidden
+                shown = row["text_fixed"] if row["text_fixed"] is not None else row["text"]
+                if find not in shown:
+                    continue
+                fixed = " ".join(shown.replace(find, replace).split())[:MAX_EDIT]
+                if not fixed:
+                    continue
+                self._conn.execute(
+                    "UPDATE segments SET text_fixed = ?, fixed_nospace = ?, fixed_by = 'user'"
+                    " WHERE recording_id = ? AND idx = ?",
+                    (fixed, squash(fixed), rec_id, row["idx"]),
+                )
+                changed += 1
+            self._conn.commit()
+        return changed
+
+    def glossary_suggestions(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Word pairs that corrections keep making, as candidates for the word list.
+
+        Looks at lines the owner or the refine step corrected, counts single
+        words that were replaced the same way at least twice, and says how many
+        uncorrected lines elsewhere still hold the wrong word.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT text, text_fixed FROM segments"
+                " WHERE fixed_by IN ('user', 'claude') AND text_fixed != ''"
+            ).fetchall()
+            known = {wrong for wrong, _ in self._glossary}
+        pairs: Counter[tuple[str, str]] = Counter()
+        for row in rows:
+            raw, fixed = row["text"].split(), row["text_fixed"].split()
+            matcher = difflib.SequenceMatcher(None, raw, fixed, autojunk=False)
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                if tag != "replace" or i2 - i1 != 1 or not 1 <= j2 - j1 <= 2:
+                    continue
+                wrong, right = raw[i1], " ".join(fixed[j1:j2])
+                if len(wrong) < MIN_SUGGESTION_WORD or squash(wrong) == squash(right):
+                    continue  # too short, or only the spacing changed
+                pairs[(wrong, right)] += 1
+        best: dict[str, tuple[str, int]] = {}
+        for (wrong, right), count in pairs.most_common():
+            if count >= 2 and wrong not in known and wrong not in best:
+                best[wrong] = (right, count)
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            for wrong, (right, count) in list(best.items())[:limit]:
+                other = self._conn.execute(
+                    "SELECT COUNT(*) FROM segments WHERE instr(text, ?) > 0"
+                    " AND (fixed_by IS NULL OR fixed_by = 'glossary')",
+                    (wrong,),
+                ).fetchone()[0]
+                out.append({"wrong": wrong, "right": right, "count": count, "other_lines": int(other)})
+        return out
+
+    # ---- backup -------------------------------------------------------------
+
+    def last_backup(self) -> str | None:
+        """Date (YYYY-MM-DD) of the newest backup copy, if there is one."""
+        try:
+            names = sorted(f for f in os.listdir(self.backup_dir) if _BACKUP_NAME.fullmatch(f))
+        except OSError:
+            return None
+        if not names:
+            return None
+        day = names[-1][6:14]
+        return f"{day[:4]}-{day[4:6]}-{day[6:]}"
+
+    def backup(self, today: date | None = None) -> str | None:
+        """Write today's copy of the database next to it; keep the newest few.
+
+        Titles, corrections, memos and the word list live only in this file.
+        Returns the new file's path, or None when today's copy already exists.
+        """
+        today = today or date.today()
+        os.makedirs(self.backup_dir, exist_ok=True)
+        path = os.path.join(self.backup_dir, f"notes-{today:%Y%m%d}.db")
+        if os.path.exists(path):
+            return None
+        tmp = path + ".tmp"
+        dest = sqlite3.connect(tmp)
+        try:
+            with self._lock:
+                self._conn.backup(dest)
+        finally:
+            dest.close()
+        os.replace(tmp, path)
+        names = sorted(f for f in os.listdir(self.backup_dir) if _BACKUP_NAME.fullmatch(f))
+        for name in names[:-BACKUPS_KEPT]:
+            os.remove(os.path.join(self.backup_dir, name))
+        return path
 
     def clear_refined(self, rec_id: int) -> bool:
         """Drop title and corrections so the recording is refined again. The owner's edits stay."""

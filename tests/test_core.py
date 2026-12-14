@@ -525,6 +525,49 @@ def test_owner_edit_wins_over_everything_and_can_be_withdrawn(store):
     assert store.edit_segment(rid, 1, "안녕하세요") == {"idx": 1, "text_fixed": None, "fixed_by": None}
 
 
+def test_word_list_candidates_come_from_repeated_corrections(store):
+    a = _done(store, "/m/a.m4a", "call", None, datetime(2026, 1, 1), ["아카노 제품 좋아요", "일단 가요"])
+    b = _done(store, "/m/b.m4a", "call", None, datetime(2026, 1, 2), ["저는 아카노 써요", "아카노 얘기", "호모턴트 써요"])
+    store.edit_segment(a, 0, "아카라 제품 좋아요")
+    store.set_refined(b, "제목", [(0, "저는 아카라 써요"), (2, "홈어시스턴트 써요")])
+    store.edit_segment(a, 1, "일단 가 요")  # spacing only: not a candidate
+
+    assert store.glossary_suggestions() == [
+        {"wrong": "아카노", "right": "아카라", "count": 2, "other_lines": 1}
+    ]  # '호모턴트' was corrected only once
+    store.glossary_set("아카노", "아카라")
+    assert store.glossary_suggestions() == []
+
+
+def test_replace_in_one_recording(store):
+    a = _done(store, "/m/a.m4a", "call", None, datetime(2026, 1, 1), ["월티 판매", "안녕", "월티 계약"])
+    b = _done(store, "/m/b.m4a", "call", None, datetime(2026, 1, 2), ["월티 얘기"])
+    assert store.replace_in_recording(a, "월티", "월패드") == 2
+    assert store.replace_in_recording(a, " ", "x") == 0
+    segs = store.transcript(a)
+    assert [s["text_fixed"] for s in segs] == ["월패드 판매", None, "월패드 계약"]
+    assert segs[0]["fixed_by"] == "user" and segs[0]["text"] == "월티 판매"
+    assert store.transcript(b)[0]["text_fixed"] is None
+
+
+def test_daily_backup_keeps_the_newest_few(store):
+    import os
+    from datetime import date
+
+    rid = _done(store, "/m/a.m4a", "call", None, datetime(2026, 1, 1), ["가"])
+    store.set_mark(rid, note="메모")
+    assert store.last_backup() is None
+    first = store.backup(date(2026, 1, 1))
+    assert first and store.backup(date(2026, 1, 1)) is None  # once a day
+    for day in range(2, 11):
+        store.backup(date(2026, 1, day))
+    names = sorted(os.listdir(store.backup_dir))
+    assert len(names) == db_mod.BACKUPS_KEPT and names[-1] == "notes-20260110.db"
+    assert store.last_backup() == "2026-01-10" and store.stats()["last_backup"] == "2026-01-10"
+    copy = db_mod.NoteDB(os.path.join(store.backup_dir, names[-1]))
+    assert copy.get_recording(rid)["note"] == "메모"
+
+
 # ---- scanner --------------------------------------------------------------
 
 
