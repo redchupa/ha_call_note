@@ -176,6 +176,11 @@ class CallNoteEngine:
                     await asyncio.sleep(300)
                     continue
                 job = await self.hass.async_add_executor_job(self.db.next_job)
+                redo = await self.hass.async_add_executor_job(self.db.next_redo)
+                # Newest first, whether it was never transcribed or is being redone.
+                if redo is not None and (job is None or redo["started_at"] > job["started_at"]):
+                    await self._redo(redo)
+                    continue
                 if job is None:
                     # Queue empty: give pieces the STT engine failed on another try.
                     piece = await self.hass.async_add_executor_job(self.db.next_failed_segment)
@@ -279,7 +284,7 @@ class CallNoteEngine:
             )
             self._notify()
 
-        await self.hass.async_add_executor_job(self.db.finish, rec_id)
+        await self.hass.async_add_executor_job(self.db.finish, rec_id, self.stt_entity_id)
         self._notify()
         # Event carries no names or transcript text: events are stored in the recorder.
         self.hass.bus.async_fire(
@@ -291,6 +296,50 @@ class CallNoteEngine:
                 "segments": len(plan),
             },
         )
+
+    async def _redo(self, job: dict[str, Any]) -> None:
+        """Transcribe a finished recording again with the current engine.
+
+        The old transcript stays in place and is replaced piece by piece, so the
+        recording can be read and searched the whole time. A piece the engine
+        fails on keeps its old text.
+        """
+        rec_id: int = job["id"]
+        entity = async_get_speech_to_text_entity(self.hass, self.stt_entity_id)
+        metadata = self._metadata()
+        if entity is None or not entity.check_metadata(metadata):
+            await asyncio.sleep(60)
+            return
+        ffmpeg = get_ffmpeg_manager(self.hass).binary
+        plan = [tuple(p) for p in json.loads(job["plan"])]
+        start_idx = int(job["redo"] or 0)
+        for idx in range(start_idx, len(plan)):
+            if not self._allowed_now():
+                return
+            if idx > start_idx:
+                newest = await self.hass.async_add_executor_job(self.db.next_job)
+                if newest is not None and newest["started_at"] > job["started_at"]:
+                    return  # a newer recording arrived: resumed later at this piece
+            seg_start, seg_end = plan[idx]
+            try:
+                pcm = await audio.decode_segment(ffmpeg, job["path"], seg_start, seg_end)
+            except (audio.AudioError, OSError) as err:
+                # The file is gone or unreadable: keep the transcript there is.
+                _LOGGER.warning("Could not read recording %d again: %s", rec_id, err)
+                await self.hass.async_add_executor_job(self.db.set_redo, rec_id, None)
+                return
+            text = await self._transcribe(entity, metadata, pcm)
+            if text is None and not await self._engine_alive(entity, metadata):
+                await self._wait_for_engine()
+                return
+            self._stt_down = False
+            if text is not None:
+                await self.hass.async_add_executor_job(
+                    self.db.save_segment, rec_id, idx, seg_start, seg_end, text, None
+                )
+            await self.hass.async_add_executor_job(self.db.set_redo, rec_id, idx + 1)
+        await self.hass.async_add_executor_job(self.db.finish_redo, rec_id, self.stt_entity_id)
+        self._notify()
 
     async def _retry_piece(self, piece: dict[str, Any]) -> None:
         """Transcribe one piece of a finished recording again."""

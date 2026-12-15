@@ -73,6 +73,10 @@ _ADDED_COLUMNS = {
         # so nothing puts it away again. NULL = never decided.
         "archived": "INTEGER",
         "audio_deleted_at": "TEXT",  # the owner deleted the audio file; the row stays
+        "engine": "TEXT",  # the STT entity that wrote the transcript; NULL before v0.8.0
+        # Transcribe again with the current engine: the next piece to redo. The old
+        # transcript stays readable and is replaced piece by piece. NULL = not asked.
+        "redo": "INTEGER",
     },
     "segments": {
         "text_fixed": "TEXT",  # corrected text; NULL when the raw text was kept
@@ -367,14 +371,15 @@ class NoteDB:
             ).fetchone()
         return dict(row) if row else None
 
-    def finish(self, rec_id: int) -> None:
+    def finish(self, rec_id: int, engine: str | None = None) -> None:
         """Mark as transcribed. A recording in which nothing was said is put away
         at once: it needs no title, and nobody wants to see it again."""
         now = datetime.now().isoformat(timespec="seconds")
         with self._lock:
             self._conn.execute(
-                "UPDATE recordings SET status = ?, progress = 100, done_at = ? WHERE id = ?",
-                (STATUS_DONE, now, rec_id),
+                "UPDATE recordings SET status = ?, progress = 100, done_at = ?, engine = ?,"
+                " redo = NULL WHERE id = ?",
+                (STATUS_DONE, now, engine, rec_id),
             )
             self._put_away_if_empty(rec_id, now)
             self._conn.commit()
@@ -420,6 +425,65 @@ class NoteDB:
                 "UPDATE recordings SET status = ?, error = ? WHERE id = ?",
                 (STATUS_ERROR, error[:500], rec_id),
             )
+            self._conn.commit()
+
+    # ---- transcribing again with a better engine ---------------------
+
+    def mark_redo(self, engine: str, go: bool) -> int:
+        """Finished recordings whose transcript another engine wrote. With go they
+        are queued to be transcribed again; otherwise only counted."""
+        where = (
+            " WHERE status = ? AND redo IS NULL AND engine IS NOT ?"
+            " AND audio_deleted_at IS NULL AND plan IS NOT NULL"
+        )
+        with self._lock:
+            if not go:
+                return int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM recordings" + where, (STATUS_DONE, engine)
+                    ).fetchone()[0]
+                )
+            cur = self._conn.execute(
+                "UPDATE recordings SET redo = 0" + where, (STATUS_DONE, engine)
+            )
+            self._conn.commit()
+            return cur.rowcount
+
+    def next_redo(self) -> dict[str, Any] | None:
+        """The newest recording waiting to be transcribed again."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM recordings WHERE status = ? AND redo IS NOT NULL"
+                " AND audio_deleted_at IS NULL AND plan IS NOT NULL"
+                " ORDER BY started_at DESC, id DESC LIMIT 1",
+                (STATUS_DONE,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def set_redo(self, rec_id: int, idx: int | None) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE recordings SET redo = ? WHERE id = ?", (idx, rec_id))
+            self._conn.commit()
+
+    def finish_redo(self, rec_id: int, engine: str) -> None:
+        """Every piece was transcribed again. The title, summary and to-dos were
+        written for the old text, so the refine step gets the recording back.
+        What the owner set (star, memo, importance, edited lines) stays."""
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock:
+            self._conn.execute(
+                "UPDATE recordings SET redo = NULL, engine = ?, title = NULL, summary = NULL,"
+                " todos = NULL, refined_at = NULL, refine_passes = NULL WHERE id = ?",
+                (engine, rec_id),
+            )
+            # 'Nothing was said' was judged from the old text: judge again.
+            self._conn.execute(
+                "UPDATE recordings SET importance = NULL, importance_by = NULL, category = NULL,"
+                " archived = CASE WHEN archived = 1 THEN NULL ELSE archived END"
+                " WHERE id = ? AND importance_by = 'auto'",
+                (rec_id,),
+            )
+            self._put_away_if_empty(rec_id, now)
             self._conn.commit()
 
     def reset(self, rec_id: int) -> bool:
@@ -476,6 +540,10 @@ class NoteDB:
                 "SELECT COALESCE(SUM(archived = 1), 0), COALESCE(SUM(audio_deleted_at IS NOT NULL), 0)"
                 " FROM recordings"
             ).fetchone()
+            redo = self._conn.execute(
+                "SELECT COUNT(*) FROM recordings WHERE status = ? AND redo IS NOT NULL",
+                (STATUS_DONE,),
+            ).fetchone()[0]
             last = self._conn.execute(
                 "SELECT id, name, kind, who, started_at, duration, done_at"
                 " FROM recordings WHERE status = ? ORDER BY done_at DESC LIMIT 1",
@@ -489,6 +557,7 @@ class NoteDB:
             "failed_segments": int(failed),
             "archived": int(archived),
             "audio_deleted": int(deleted),
+            "redo": int(redo),
             "last_backup": self.last_backup(),
             "current": dict(current) if current else None,
             "last": dict(last) if last else None,

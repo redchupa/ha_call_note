@@ -36,6 +36,7 @@ def async_register(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_delete_audio)
     websocket_api.async_register_command(hass, ws_set_importance)
     websocket_api.async_register_command(hass, ws_delete_archived_audio)
+    websocket_api.async_register_command(hass, ws_retranscribe)
     websocket_api.async_register_command(hass, ws_glossary_list)
     websocket_api.async_register_command(hass, ws_glossary_set)
     websocket_api.async_register_command(hass, ws_glossary_delete)
@@ -401,6 +402,27 @@ async def ws_delete_archived_audio(hass: HomeAssistant, connection: websocket_ap
     _LOGGER.info("Deleted %d audio files of put-away recordings on the owner's request", count)
     async_dispatcher_send(hass, SIGNAL_UPDATED)
     connection.send_result(msg["id"], {"count": count, "bytes": freed_total, "deleted": True})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/retranscribe",
+        # False only counts the recordings another engine transcribed
+        vol.Optional("confirm", default=False): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_retranscribe(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Transcribe again what an earlier STT engine wrote. Old text stays until replaced."""
+    if (db := _db(hass, connection, msg["id"])) is None:
+        return
+    engine = hass.config_entries.async_loaded_entries(DOMAIN)[0].runtime_data.engine
+    count = await hass.async_add_executor_job(db.mark_redo, engine.stt_entity_id, msg["confirm"])
+    if msg["confirm"]:
+        engine.wake()
+        async_dispatcher_send(hass, SIGNAL_UPDATED)
+    connection.send_result(msg["id"], {"count": count, "queued": msg["confirm"]})
 
 
 # ---- word list: words the STT engine keeps getting wrong ---------------------

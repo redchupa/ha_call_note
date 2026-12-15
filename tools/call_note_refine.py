@@ -216,6 +216,11 @@ async def cmd_score(ha: HomeAssistant, args: argparse.Namespace) -> None:
     print(f"scored: {args.id} -> {args.importance} ({args.category or '-'})")
 
 
+async def cmd_redo(ha: HomeAssistant, args: argparse.Namespace) -> None:
+    res = await ha.call("retranscribe", confirm=args.go)
+    print(f"{'queued' if res['queued'] else 'would queue'}: {res['count']} recordings")
+
+
 async def cmd_clear(ha: HomeAssistant, args: argparse.Namespace) -> None:
     await ha.call("clear_refined", recording_id=args.id)
     print("cleared")
@@ -241,13 +246,15 @@ async def main() -> None:
     p.add_argument("id", type=int)
     p.add_argument("answer")
     p.add_argument("--keep", action="store_true", help="keep the answer and transcript files")
+    p = sub.add_parser("redo", help="transcribe again what an earlier STT engine wrote")
+    p.add_argument("--go", action="store_true", help="queue them; without it only count")
     p = sub.add_parser("clear")
     p.add_argument("id", type=int)
     args = parser.parse_args()
 
     url, token = connection(args.env)
     async with HomeAssistant(url, token) as ha:
-        await {"queue": cmd_queue, "source": cmd_source, "push": cmd_push, "clear": cmd_clear, "score": cmd_score}[args.cmd](ha, args)
+        await {"queue": cmd_queue, "source": cmd_source, "push": cmd_push, "clear": cmd_clear, "score": cmd_score, "redo": cmd_redo}[args.cmd](ha, args)
 
 
 if __name__ == "__main__":

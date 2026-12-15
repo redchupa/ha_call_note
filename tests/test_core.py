@@ -745,3 +745,39 @@ def test_delete_audio_keeps_the_row(store, tmp_path):
     assert store.archived_audio() == []  # nothing left to delete
     assert store.mark_audio_deleted(rid, purge=True)
     assert store.transcript(rid) == [] and store.stats()["audio_deleted"] == 1
+
+
+def test_transcribe_again_keeps_owner_work(store, monkeypatch):
+    old = _done(store, "/m/a.m4a", "call", "홍길동", datetime(2026, 5, 1), ["가나다", "라마바"])
+    silent = _done(store, "/m/b.m4a", "call", None, datetime(2026, 5, 2), [""])
+    store.set_refined(old, "제목", [], summary="요약", importance=3, category="work")
+    store.edit_segment(old, 1, "직접 고친 줄")
+    store.set_mark(old, True, "메모", None, None)
+    monkeypatch.setattr(db_mod, "EMPTY_CHARS", 8)
+    assert store.sweep_empty() == 1  # the silent one is put away
+
+    assert store.mark_redo("stt.new", False) == 2 and store.stats()["redo"] == 0
+    assert store.mark_redo("stt.new", True) == 2 and store.mark_redo("stt.new", True) == 0
+    assert store.stats()["redo"] == 2
+
+    job = store.next_redo()
+    assert job["id"] == silent and job["redo"] == 0  # newest first
+    store.save_segment(silent, 0, 0.0, 30.0, "이번에는 말소리가 제대로 들렸습니다", None)
+    store.finish_redo(silent, "stt.new")
+    rec = store.get_recording(silent)
+    assert (rec["importance"], rec["archived"]) == (None, None)
+
+    job = store.next_redo()
+    assert job["id"] == old
+    store.save_segment(old, 0, 0.0, 30.0, "새로 받아쓴 줄", None)
+    store.set_redo(old, 1)
+    assert store.next_redo()["redo"] == 1 and store.get_recording(old)["title"] == "제목"
+    store.save_segment(old, 1, 30.0, 60.0, "새로 받아쓴 둘째 줄", None)
+    store.finish_redo(old, "stt.new")
+    rec = store.get_recording(old)
+    assert rec["title"] is None and rec["starred"] == 1 and rec["note"] == "메모"
+    lines = store.transcript(old)
+    assert lines[0]["text"] == "새로 받아쓴 줄"
+    assert lines[1]["text_fixed"] == "직접 고친 줄"  # what the owner typed stays
+    assert store.next_redo() is None and store.mark_redo("stt.new", False) == 0
+    assert [r["id"] for r in store.refine_queue()["recordings"]] == [silent, old]

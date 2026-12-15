@@ -645,6 +645,7 @@ class HaCallNotePanel extends HTMLElement {
       if (s.error) parts.push(`오류 ${s.error.toLocaleString()}`);
       if (s.failed_segments) parts.push(`못 알아들은 곳 ${s.failed_segments.toLocaleString()}`);
       if (s.archived) parts.push(`정리함 ${s.archived.toLocaleString()}`);
+      if (s.redo) parts.push(`다시 받아쓰기 대기 ${s.redo.toLocaleString()}`);
       if (s.last_backup) parts.push(`백업 ${s.last_backup.slice(5).replace("-", "/")}`);
       this._$("stats").textContent = parts.join(" · ");
     } catch (_err) {

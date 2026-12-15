@@ -59,6 +59,19 @@
 
 Importance (1-5) and a category come from the refine step; the lowest importance and silent recordings are put away (out of the list and the search, files untouched). Audio files are deleted only when you press the delete button.
 
+## 엔진을 바꾼 뒤 다시 받아쓰기
+
+더 정확한 음성 인식 엔진으로 바꿨다면(예: 다른 PC에서 돌리는 Whisper large 모델을 Wyoming으로 연결), 예전 엔진이 받아쓴 녹음을 새 엔진으로 다시 받아쓸 수 있습니다.
+
+```bash
+python tools/call_note_refine.py redo        # 몇 건인지만 확인
+python tools/call_note_refine.py redo --go   # 대기열에 넣기
+```
+
+- 예전 대본은 새 대본이 완성될 때까지 그대로 남아 있어 그동안에도 검색됩니다.
+- 직접 고친 줄, 별표, 메모, 직접 정한 중요도는 유지됩니다. 제목과 요약은 새 대본 기준으로 다시 붙습니다.
+- 최신 녹음부터 처리하고, 엔진이 꺼져 있으면 켜질 때까지 기다렸다가 이어서 합니다.
+
 ## 필요한 것
 
 - Home Assistant 2025.12 이상
