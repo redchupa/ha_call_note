@@ -54,7 +54,7 @@ STT_DOWN_PAUSE = 300  # seconds to wait when the STT engine keeps failing
 RETRY_FAIL_PAUSE = 120  # seconds to wait after a failed piece failed again
 CHUNK_BYTES = 8192
 STT_TIMEOUT = 180  # seconds for one piece; an engine that was cut off never answers
-PROBE_TIMEOUT = 30
+PROBE_TIMEOUT = 20
 FALLBACK_AFTER = 900  # seconds the chosen engine must be off before the stand-in is used
 FALLBACK_DAYS = 7  # the stand-in only does recordings this recent; older ones wait
 AUDIO_FAILS_IN_ROW = 5  # so many unreadable files in a row: something else is wrong
@@ -97,6 +97,7 @@ class CallNoteEngine:
         self._wake = asyncio.Event()
         self._scan_lock = asyncio.Lock()
         self._down_since: datetime | None = None  # the chosen engine stopped answering then
+        self._last_probe_dead = False
         self._down_warned = False
         self._storage_down = False  # the recording folder could not be read
         self._audio_failures = 0
@@ -530,6 +531,9 @@ class CallNoteEngine:
         async def silence() -> AsyncIterator[bytes]:
             yield bytes(audio.BYTES_PER_SECOND)
 
+        if self._last_probe_dead:
+            self._last_probe_dead = False  # asked a moment ago, inside _transcribe
+            return False
         try:
             async with asyncio.timeout(PROBE_TIMEOUT):
                 result = await entity.internal_async_process_audio_stream(metadata, silence())
@@ -548,6 +552,7 @@ class CallNoteEngine:
             for pos in range(0, len(pcm), CHUNK_BYTES):
                 yield pcm[pos : pos + CHUNK_BYTES]
 
+        self._last_probe_dead = False
         for attempt in range(STT_RETRIES):
             try:
                 async with asyncio.timeout(STT_TIMEOUT):
@@ -557,5 +562,11 @@ class CallNoteEngine:
             else:
                 if result.result == SpeechResultState.SUCCESS:
                     return result.text or ""
+            # A machine that is switched off does not even refuse the connection,
+            # so every further try would wait for its full time limit. Ask once
+            # whether anybody is there before trying again.
+            if not await self._engine_alive(entity, metadata):
+                self._last_probe_dead = True
+                return None
             await asyncio.sleep(5 * (attempt + 1))
         return None
