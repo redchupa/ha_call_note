@@ -52,7 +52,19 @@ CREATE TABLE IF NOT EXISTS glossary (
     wrong TEXT PRIMARY KEY,
     right TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS rules (
+    who  TEXT PRIMARY KEY,
+    rule TEXT NOT NULL,   -- 'archive', 'important' or 'none' (the owner wants no rule)
+    by   TEXT NOT NULL,   -- 'auto' or 'user'
+    at   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS people (
+    who        TEXT PRIMARY KEY,
+    digest     TEXT,      -- what the calls with this person were about, by the refine step
+    updated_at TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_recordings_status ON recordings(status);
+CREATE INDEX IF NOT EXISTS idx_recordings_who ON recordings(who);
 CREATE INDEX IF NOT EXISTS idx_recordings_started ON recordings(started_at);
 """
 
@@ -81,6 +93,13 @@ _ADDED_COLUMNS = {
         # Transcribe again with the current engine: the next piece to redo. The old
         # transcript stays readable and is replaced piece by piece. NULL = not asked.
         "redo": "INTEGER",
+        "speakers": "INTEGER",  # 1 when the transcript says who spoke ([me] / [them] lines)
+        "archived_at": "TEXT",  # when it was put away (set by a trigger)
+        "events": "TEXT",  # JSON list of dated appointments found by the refine step
+        "events_sent": "INTEGER",  # 1 once they were offered to the calendar
+        "notified_at": "TEXT",  # the owner was told about this important recording
+        "embedded_at": "TEXT",  # meaning-search vectors were made then ...
+        "embedded_model": "TEXT",  # ... with this model
     },
     "segments": {
         "text_fixed": "TEXT",  # corrected text; NULL when the raw text was kept
@@ -95,6 +114,13 @@ _ADDED_COLUMNS = {
 }
 
 MAX_TITLE = 120
+MAX_EVENTS = 10
+MAX_DIGEST = 1500
+AUTO_RULE_AFTER = 3  # so many adverts or spam calls from one number: put the rest away
+IMPORTANT_FLOOR = 76  # the least importance of a recording under an 'important' rule
+RULES = ("archive", "important")
+CHUNK_CHARS = 600  # one meaning-search vector covers about this much text
+MAX_CHUNKS = 12
 CATEGORIES = (
     "work", "client", "finance", "public", "health", "family", "kids", "personal",
     "home", "car", "booking", "shopping", "service", "delivery", "memo",
@@ -127,10 +153,50 @@ MISSING_ERROR = "File is missing"
 KEEP_BEFORE_REDO = "notes-keep-before-redo.db"
 
 
+# An engine that can tell voices apart starts each turn with one of these marks.
+_SPEAKER = re.compile(r"(?:^|\s+)\[(me|them)\][ \t]*")
+_NUMBER_LIKE = re.compile(r"^[\d\s()+\-]{7,}$")
+
+
+def speaker_lines(text: str) -> str:
+    """Put every '[me]' / '[them]' mark at the start of a line of its own."""
+    if "[me]" not in text and "[them]" not in text:
+        return text
+    return _SPEAKER.sub(lambda m: f"\n[{m.group(1)}] ", text).strip()
+
+
+def strip_speakers(text: str) -> str:
+    return _SPEAKER.sub(" ", text).strip() if "[" in text else text
+
+
 def tidy_engine_text(text: str) -> str:
     """Cut an engine's answer to a sane size and collapse a phrase it repeated."""
     text = text.replace("\x00", "")[: MAX_SEGMENT_CHARS * 5]
-    return _REPEAT.sub(r"\1", text)[:MAX_SEGMENT_CHARS].strip()
+    return speaker_lines(_REPEAT.sub(r"\1", text)[:MAX_SEGMENT_CHARS].strip())
+
+
+def clean_events(events: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    """Keep appointments that have a title and a real date or date-time."""
+    out: list[dict[str, str]] = []
+    for event in events or []:
+        title = " ".join(str(event.get("title") or "").split())[:MAX_TITLE]
+        item = {"title": title}
+        for key in ("start", "end"):
+            value = str(event.get(key) or "").strip()
+            if not value:
+                continue
+            try:
+                if len(value) <= 10:
+                    date.fromisoformat(value)
+                else:
+                    value = datetime.fromisoformat(value).replace(tzinfo=None).isoformat(timespec="minutes")
+            except ValueError:
+                value = ""
+            if value:
+                item[key] = value
+        if title and "start" in item:
+            out.append(item)
+    return out[:MAX_EVENTS]
 
 
 def _healthy(path: str) -> bool:
@@ -171,8 +237,9 @@ def restore_if_broken(path: str, backup_dir: str) -> str | None:
 
 
 def squash(text: str) -> str:
-    """Drop all whitespace so '냉장 고' and '냉장고' match each other."""
-    return _SPACES.sub("", text)
+    """Drop all whitespace so '냉장 고' and '냉장고' match each other. Speaker
+    marks are not part of what was said."""
+    return _SPACES.sub("", _SPEAKER.sub("", text) if "[" in text else text)
 
 
 def search_terms(keyword: str) -> list[str]:
@@ -223,6 +290,28 @@ class NoteDB:
                             "UPDATE recordings SET importance = importance * 20 - 10"
                             " WHERE importance BETWEEN 1 AND 5"
                         )
+                    if (table, name) == ("recordings", "speakers"):
+                        # An engine with speaker marks may have been connected before
+                        # this version: take the marks out of the search text.
+                        for row in self._conn.execute(
+                            "SELECT rowid AS r, text FROM segments"
+                            " WHERE text LIKE '%[me]%' OR text LIKE '%[them]%'"
+                        ).fetchall():
+                            text = speaker_lines(row["text"])
+                            self._conn.execute(
+                                "UPDATE segments SET text = ?, text_nospace = ? WHERE rowid = ?",
+                                (text, squash(text), row["r"]),
+                            )
+                        self._conn.execute(
+                            "UPDATE recordings SET speakers = 1 WHERE id IN (SELECT recording_id"
+                            " FROM segments WHERE text LIKE '[me]%' OR text LIKE '[them]%')"
+                        )
+                    if (table, name) == ("recordings", "archived_at"):
+                        # The count-down for emptying the put-away box starts now.
+                        self._conn.execute(
+                            "UPDATE recordings SET archived_at = ? WHERE archived = 1",
+                            (datetime.now().isoformat(timespec="seconds"),),
+                        )
                     if (table, name) == ("segments", "failed"):
                         # Before v0.3.1 a failed piece was stored as an empty line, the
                         # same as real silence. Try every empty line once more: silence
@@ -234,6 +323,13 @@ class NoteDB:
                         self._conn.execute(
                             "UPDATE segments SET fixed_by = 'claude' WHERE text_fixed IS NOT NULL"
                         )
+
+        self._conn.executescript(
+            "CREATE TRIGGER IF NOT EXISTS trg_archived_at AFTER UPDATE OF archived ON recordings"
+            " WHEN NEW.archived = 1 AND OLD.archived IS NOT 1 BEGIN"
+            "  UPDATE recordings SET archived_at = strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')"
+            "  WHERE id = NEW.id; END;"
+        )
 
     # ---- word list (glossary) ------------------------------------------
 
@@ -467,8 +563,22 @@ class NoteDB:
                 " redo = ? WHERE id = ?",
                 (STATUS_DONE, now, engine, 0 if stand_in else None, rec_id),
             )
-            self._put_away_if_empty(rec_id, now)
+            self._after_transcript(rec_id, now)
             self._conn.commit()
+
+    def _after_transcript(self, rec_id: int, now: str) -> None:
+        """A transcript is complete (first time or again). Caller holds the lock."""
+        marked = self._conn.execute(
+            "SELECT 1 FROM segments WHERE recording_id = ? AND (text LIKE '[me]%'"
+            " OR text LIKE '[them]%' OR text LIKE '%' || char(10) || '[%') LIMIT 1",
+            (rec_id,),
+        ).fetchone()
+        self._conn.execute(
+            "UPDATE recordings SET speakers = ?, embedded_at = NULL WHERE id = ?",
+            (1 if marked else None, rec_id),
+        )
+        if not self._put_away_if_empty(rec_id, now):
+            self._apply_rule(rec_id, now)
 
     def _put_away_if_empty(self, rec_id: int, now: str) -> bool:
         """Caller holds the lock and commits."""
@@ -516,23 +626,25 @@ class NoteDB:
 
     # ---- transcribing again with a better engine ---------------------
 
-    def mark_redo(self, engine: str, go: bool) -> int:
+    def mark_redo(self, engine: str, go: bool, speakers: bool = False) -> int:
         """Finished recordings whose transcript another engine wrote. With go they
-        are queued to be transcribed again; otherwise only counted."""
+        are queued to be transcribed again; otherwise only counted.
+
+        speakers also takes the ones this engine wrote before it could tell the
+        voices apart (recordings in which nothing was said are left out).
+        """
         where = (
-            " WHERE status = ? AND redo IS NULL AND engine IS NOT ?"
+            " WHERE status = ? AND redo IS NULL AND (engine IS NOT ?"
+            "  OR (? AND speakers IS NOT 1 AND importance_by IS NOT 'auto'))"
             " AND audio_deleted_at IS NULL AND plan IS NOT NULL"
         )
+        args = (STATUS_DONE, engine, 1 if speakers else 0)
         with self._lock:
             if not go:
                 return int(
-                    self._conn.execute(
-                        "SELECT COUNT(*) FROM recordings" + where, (STATUS_DONE, engine)
-                    ).fetchone()[0]
+                    self._conn.execute("SELECT COUNT(*) FROM recordings" + where, args).fetchone()[0]
                 )
-            cur = self._conn.execute(
-                "UPDATE recordings SET redo = 0" + where, (STATUS_DONE, engine)
-            )
+            cur = self._conn.execute("UPDATE recordings SET redo = 0" + where, args)
             self._conn.commit()
             return cur.rowcount
 
@@ -605,7 +717,7 @@ class NoteDB:
                 " WHERE id = ? AND importance_by = 'auto'",
                 (rec_id,),
             )
-            self._put_away_if_empty(rec_id, now)
+            self._after_transcript(rec_id, now)
             self._conn.commit()
 
     def reset(self, rec_id: int) -> bool:
@@ -667,6 +779,11 @@ class NoteDB:
                 "SELECT COUNT(*) FROM recordings WHERE status = ? AND redo IS NOT NULL",
                 (STATUS_DONE,),
             ).fetchone()[0]
+            speakers, embedded = self._conn.execute(
+                "SELECT COALESCE(SUM(speakers = 1), 0), COALESCE(SUM(embedded_at IS NOT NULL), 0)"
+                " FROM recordings WHERE status = ?",
+                (STATUS_DONE,),
+            ).fetchone()
             last = self._conn.execute(
                 "SELECT id, name, kind, who, started_at, duration, done_at"
                 " FROM recordings WHERE status = ? ORDER BY done_at DESC LIMIT 1",
@@ -681,6 +798,8 @@ class NoteDB:
             "archived": int(archived),
             "audio_deleted": int(deleted),
             "redo": int(redo),
+            "speakers": int(speakers),
+            "embedded": int(embedded),
             "last_backup": self.last_backup(),
             "current": dict(current) if current else None,
             "last": dict(last) if last else None,
@@ -727,14 +846,18 @@ class NoteDB:
                 "SELECT id, path, name, kind, who, started_at, duration, status, progress,"
                 " title, refined_at, refine_passes, summary, todos, starred, note,"
                 " importance, importance_by, importance_parts, category, category_by, archived,"
-                " audio_deleted_at, size"
+                " audio_deleted_at, size, speakers, events, archived_at"
                 " FROM recordings WHERE id = ?",
                 (rec_id,),
             ).fetchone()
-        if row is None:
-            return None
+            if row is None:
+                return None
+            rule = self._rule(row["who"])
         rec = dict(row)
         rec["todos"] = json.loads(rec["todos"]) if rec["todos"] else []
+        rec["events"] = json.loads(rec["events"]) if rec["events"] else []
+        rec["rule"] = rule["rule"] if rule and rule["rule"] in RULES else None
+        rec["rule_by"] = rule["by"] if rec["rule"] else None
         return rec
 
     def set_mark(
@@ -783,12 +906,215 @@ class NoteDB:
         """Everyone with a name in a file name: how often, how long, when last."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT who, COUNT(*) AS count, MAX(started_at) AS last_at,"
-                " COALESCE(SUM(duration), 0) AS total_s"
-                " FROM recordings WHERE who IS NOT NULL AND who != ''"
-                " GROUP BY who ORDER BY count DESC, last_at DESC"
+                "SELECT r.who, COUNT(*) AS count, MAX(r.started_at) AS last_at,"
+                " COALESCE(SUM(r.duration), 0) AS total_s,"
+                " (SELECT rule FROM rules x WHERE x.who = r.who AND x.rule != 'none') AS rule"
+                " FROM recordings r WHERE r.who IS NOT NULL AND r.who != ''"
+                " GROUP BY r.who ORDER BY count DESC, last_at DESC"
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def person(self, who: str) -> dict[str, Any] | None:
+        """One page about one person: how often and when, what the calls were
+        about, what is still to do, and the rule for their recordings."""
+        with self._lock:
+            head = self._conn.execute(
+                "SELECT COUNT(*) AS count, MIN(started_at) AS first_at, MAX(started_at) AS last_at,"
+                " COALESCE(SUM(duration), 0) AS total_s, MAX(importance) AS top_importance,"
+                " COALESCE(SUM(archived = 1), 0) AS archived"
+                " FROM recordings WHERE who = ?",
+                (who,),
+            ).fetchone()
+            if not head["count"]:
+                return None
+            recent = self._conn.execute(
+                "SELECT id, started_at, duration, title, summary, importance, category, todos"
+                " FROM recordings WHERE who = ? AND archived IS NOT 1 AND title IS NOT NULL"
+                " ORDER BY started_at DESC LIMIT 10",
+                (who,),
+            ).fetchall()
+            cats = self._conn.execute(
+                "SELECT category, COUNT(*) AS n FROM recordings WHERE who = ? AND category IS NOT NULL"
+                " GROUP BY category ORDER BY n DESC LIMIT 4",
+                (who,),
+            ).fetchall()
+            digest = self._conn.execute(
+                "SELECT digest, updated_at FROM people WHERE who = ?", (who,)
+            ).fetchone()
+            rule = self._rule(who)
+        todos = [
+            {"recording_id": r["id"], "started_at": r["started_at"], "todo": item}
+            for r in recent
+            for item in (json.loads(r["todos"]) if r["todos"] else [])
+        ][:12]
+        return {
+            "who": who,
+            **dict(head),
+            "categories": [dict(c) for c in cats],
+            "recent": [
+                {k: r[k] for k in ("id", "started_at", "duration", "title", "summary", "importance", "category")}
+                for r in recent[:5]
+            ],
+            "todos": todos,
+            "digest": digest["digest"] if digest else None,
+            "digest_at": digest["updated_at"] if digest else None,
+            "rule": rule["rule"] if rule and rule["rule"] in RULES else None,
+            "rule_by": rule["by"] if rule and rule["rule"] in RULES else None,
+        }
+
+    def people_queue(self, limit: int = 5, min_calls: int = 2) -> list[dict[str, Any]]:
+        """People whose page needs writing: several refined calls and nothing
+        written yet, or a call refined since. With what the calls were about."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT r.who, COUNT(*) AS n FROM recordings r LEFT JOIN people p ON p.who = r.who"
+                " WHERE r.who IS NOT NULL AND r.who != '' AND r.title IS NOT NULL"
+                " AND r.archived IS NOT 1 GROUP BY r.who"
+                " HAVING n >= ? AND (MAX(p.updated_at) IS NULL OR MAX(r.refined_at) > MAX(p.updated_at))"
+                " ORDER BY MAX(r.started_at) DESC LIMIT ?",
+                (min_calls, limit),
+            ).fetchall()
+            out = []
+            for row in rows:
+                calls = self._conn.execute(
+                    "SELECT started_at, duration, title, summary, todos, importance, category"
+                    " FROM recordings WHERE who = ? AND title IS NOT NULL AND archived IS NOT 1"
+                    " ORDER BY started_at DESC LIMIT 15",
+                    (row["who"],),
+                ).fetchall()
+                out.append(
+                    {
+                        "who": row["who"],
+                        "calls": [
+                            {**dict(c), "todos": json.loads(c["todos"]) if c["todos"] else []}
+                            for c in calls
+                        ],
+                    }
+                )
+        return out
+
+    def set_person_digest(self, who: str, digest: str) -> bool:
+        digest = digest.strip()[:MAX_DIGEST]
+        with self._lock:
+            if not self._conn.execute("SELECT 1 FROM recordings WHERE who = ? LIMIT 1", (who,)).fetchone():
+                return False
+            self._conn.execute(
+                "INSERT INTO people (who, digest, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT(who) DO UPDATE SET digest = excluded.digest, updated_at = excluded.updated_at",
+                (who, digest or None, datetime.now().isoformat(timespec="seconds")),
+            )
+            self._conn.commit()
+        return True
+
+    # ---- rules per person or number ----------------------------------------
+
+    def _rule(self, who: str | None) -> sqlite3.Row | None:
+        """Caller holds the lock."""
+        if not who:
+            return None
+        return self._conn.execute("SELECT rule, by FROM rules WHERE who = ?", (who,)).fetchone()
+
+    def rules(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT x.who, x.rule, x.by, x.at,"
+                    " (SELECT COUNT(*) FROM recordings r WHERE r.who = x.who) AS count"
+                    " FROM rules x WHERE x.rule != 'none' ORDER BY x.at DESC"
+                )
+            ]
+
+    def set_rule(self, who: str, rule: str | None) -> int:
+        """The owner's rule for everything from one person or number: 'archive'
+        (put away at once), 'important' (never put away, at least IMPORTANT_FLOOR)
+        or None (no rule, and none is made automatically again).
+        Returns how many existing recordings changed."""
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO rules (who, rule, by, at) VALUES (?, ?, 'user', ?)"
+                " ON CONFLICT(who) DO UPDATE SET rule = excluded.rule, by = 'user', at = excluded.at",
+                (who, rule if rule in RULES else "none", now),
+            )
+            if rule != "archive":
+                # What an 'archive' rule put away comes back and gets its title after all.
+                self._conn.execute(
+                    "UPDATE recordings SET importance = NULL, importance_by = NULL, archived = NULL,"
+                    " category = CASE WHEN title IS NULL THEN NULL ELSE category END,"
+                    " refined_at = CASE WHEN title IS NULL THEN NULL ELSE refined_at END"
+                    " WHERE who = ? AND importance_by = 'rule'",
+                    (who,),
+                )
+            changed = self._apply_rule_to_all(who, now)
+            self._conn.commit()
+        return changed
+
+    def _apply_rule_to_all(self, who: str, now: str) -> int:
+        """Caller holds the lock and commits."""
+        rule = self._rule(who)
+        if rule is None or rule["rule"] not in RULES:
+            return 0
+        if rule["rule"] == "archive":
+            ids = [
+                r["id"]
+                for r in self._conn.execute(
+                    "SELECT id FROM recordings WHERE who = ? AND status = ? AND archived IS NULL"
+                    " AND starred IS NOT 1 AND importance_by IS NOT 'user'",
+                    (who, STATUS_DONE),
+                )
+            ]
+            for rec_id in ids:
+                self._apply_rule(rec_id, now)
+            return len(ids)
+        cur = self._conn.execute(
+            "UPDATE recordings SET importance = MAX(COALESCE(importance, 0), ?),"
+            " archived = CASE WHEN archived = 1 THEN NULL ELSE archived END"
+            " WHERE who = ? AND importance_by IN ('claude', 'rule')"
+            " AND (importance < ? OR archived = 1)",
+            (IMPORTANT_FLOOR, who, IMPORTANT_FLOOR),
+        )
+        return cur.rowcount
+
+    def _apply_rule(self, rec_id: int, now: str) -> bool:
+        """Put a finished recording away when its number has an 'archive' rule.
+        It needs no title then. Caller holds the lock and commits."""
+        row = self._conn.execute("SELECT who FROM recordings WHERE id = ?", (rec_id,)).fetchone()
+        rule = self._rule(row["who"]) if row else None
+        if rule is None or rule["rule"] != "archive":
+            return False
+        cur = self._conn.execute(
+            "UPDATE recordings SET importance = 5, importance_by = 'rule', importance_parts = NULL,"
+            " category = CASE WHEN category IS NOT NULL OR ? = 'user' THEN category ELSE 'spam' END,"
+            " refined_at = COALESCE(refined_at, ?),"
+            " archived = CASE WHEN starred = 1 OR archived = 0 THEN archived ELSE 1 END"
+            " WHERE id = ? AND importance_by IS NOT 'user'",
+            (rule["by"], now, rec_id),
+        )
+        return cur.rowcount > 0
+
+    def _auto_rule(self, rec_id: int) -> None:
+        """A number judged advert or spam AUTO_RULE_AFTER times gets an 'archive'
+        rule. Only numbers: a saved contact is never ruled out automatically.
+        Caller holds the lock and commits."""
+        row = self._conn.execute(
+            "SELECT who, category FROM recordings WHERE id = ?", (rec_id,)
+        ).fetchone()
+        if not row or row["category"] not in ("ad", "spam") or not row["who"]:
+            return
+        if not _NUMBER_LIKE.fullmatch(row["who"]) or self._rule(row["who"]) is not None:
+            return
+        count = self._conn.execute(
+            "SELECT COUNT(*) FROM recordings WHERE who = ? AND category IN ('ad', 'spam')",
+            (row["who"],),
+        ).fetchone()[0]
+        if count >= AUTO_RULE_AFTER:
+            now = datetime.now().isoformat(timespec="seconds")
+            self._conn.execute(
+                "INSERT INTO rules (who, rule, by, at) VALUES (?, 'archive', 'auto', ?)",
+                (row["who"], now),
+            )
+            self._apply_rule_to_all(row["who"], now)
 
     def transcript(self, rec_id: int) -> list[dict[str, Any]]:
         with self._lock:
@@ -905,6 +1231,7 @@ class NoteDB:
         importance: int | None = None,
         category: str | None = None,
         parts: dict[str, int] | None = None,
+        events: list[dict[str, Any]] | None = None,
     ) -> int | None:
         """Store the title and corrected segment texts. Raw text is never changed.
 
@@ -935,7 +1262,7 @@ class NoteDB:
                 if text is None:
                     fixed: str | None = ""  # hidden line
                 else:
-                    text = text.strip()
+                    text = speaker_lines(text.strip())
                     fixed = None if not text or text == raw[idx].strip() else text
                     if fixed is None:  # correction withdrawn: the word list applies again
                         fixed = self._gloss(raw[idx])
@@ -948,15 +1275,17 @@ class NoteDB:
             summary = (summary or "").strip()[:MAX_SUMMARY] or None
             items = [" ".join(t.split())[:MAX_TODO] for t in (todos or [])]
             items = [t for t in items if t][:MAX_TODOS]
+            dated = clean_events(events)
             self._conn.execute(
                 "UPDATE recordings SET title = ?, refined_at = ?, refine_passes = ?,"
-                " summary = ?, todos = ? WHERE id = ?",
+                " summary = ?, todos = ?, events = ?, events_sent = NULL WHERE id = ?",
                 (
                     title or None,
                     datetime.now().isoformat(timespec="seconds"),
                     passes,
                     summary,
                     json.dumps(items, ensure_ascii=False) if items else None,
+                    json.dumps(dated, ensure_ascii=False) if dated else None,
                     rec_id,
                 ),
             )
@@ -989,9 +1318,14 @@ class NoteDB:
         }
         if clean:
             importance = sum(clean.values())
+        self._auto_rule(rec_id)
         if importance is None:
             return
         importance = max(1, min(MAX_IMPORTANCE, int(importance)))
+        who = self._conn.execute("SELECT who FROM recordings WHERE id = ?", (rec_id,)).fetchone()
+        rule = self._rule(who["who"]) if who else None
+        if rule is not None and rule["rule"] == "important":
+            importance = max(importance, IMPORTANT_FLOOR)
         self._conn.execute(
             "UPDATE recordings SET importance = ?, importance_by = 'claude', importance_parts = ?"
             " WHERE id = ? AND importance_by IS NOT 'user'",
@@ -1002,6 +1336,134 @@ class NoteDB:
             " AND importance_by = 'claude' AND archived IS NULL AND starred IS NOT 1",
             (rec_id, AUTO_ARCHIVE_AT),
         )
+
+    # ---- calendar, notification, emptying the put-away box ------------------
+
+    def claim_events(self, rec_id: int, recent_days: int = 30) -> list[dict[str, str]]:
+        """The appointments of a recording, once: they are marked as offered.
+        Only for a recent recording, and only dates that are not over yet, so
+        refining years of old calls does not fill the calendar."""
+        today = date.today().isoformat()
+        since = (datetime.now() - timedelta(days=recent_days)).isoformat(timespec="seconds")
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT events FROM recordings WHERE id = ? AND events IS NOT NULL"
+                " AND events_sent IS NOT 1 AND started_at >= ?",
+                (rec_id, since),
+            ).fetchone()
+            if row is None:
+                return []
+            self._conn.execute("UPDATE recordings SET events_sent = 1 WHERE id = ?", (rec_id,))
+            self._conn.commit()
+        return [e for e in json.loads(row["events"]) if e.get("end", e["start"])[:10] >= today]
+
+    def claim_notice(self, rec_id: int, min_importance: int, recent_days: int = 3) -> dict[str, Any] | None:
+        """A recent recording that matters this much and was not announced yet.
+        It is marked as announced."""
+        since = (datetime.now() - timedelta(days=recent_days)).isoformat(timespec="seconds")
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, who, kind, started_at, title, todos, importance FROM recordings"
+                " WHERE id = ? AND importance >= ? AND notified_at IS NULL AND started_at >= ?"
+                " AND archived IS NOT 1 AND title IS NOT NULL",
+                (rec_id, min_importance, since),
+            ).fetchone()
+            if row is None:
+                return None
+            self._conn.execute("UPDATE recordings SET notified_at = ? WHERE id = ?", (now, rec_id))
+            self._conn.commit()
+        rec = dict(row)
+        rec["todos"] = json.loads(rec["todos"]) if rec["todos"] else []
+        return rec
+
+    def recent(self, rec_id: int, days: int) -> bool:
+        since = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+        with self._lock:
+            return bool(
+                self._conn.execute(
+                    "SELECT 1 FROM recordings WHERE id = ? AND started_at >= ?", (rec_id, since)
+                ).fetchone()
+            )
+
+    def purgeable_audio(self, days: int) -> list[dict[str, Any]]:
+        """Audio files of recordings put away at least this many days ago.
+        Starred ones, ones with the owner's memo and ones the owner scored stay."""
+        if days < 1:
+            return []
+        before = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, path, size FROM recordings WHERE archived = 1"
+                " AND audio_deleted_at IS NULL AND starred IS NOT 1 AND note IS NULL"
+                " AND importance_by IS NOT 'user'"
+                " AND archived_at IS NOT NULL AND archived_at <= ?",
+                (before,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- meaning search: text chunks and their vectors ----------------------
+
+    def embed_queue(self, model: str, limit: int = 8) -> list[dict[str, Any]]:
+        """Finished recordings whose vectors are missing, were made with another
+        model, or are older than the title. Newest first, with their text in chunks."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, title, summary FROM recordings WHERE status = ? AND redo IS NULL"
+                " AND archived IS NOT 1 AND (embedded_at IS NULL OR embedded_model IS NOT ?"
+                "  OR (refined_at IS NOT NULL AND refined_at > embedded_at))"
+                " ORDER BY started_at DESC, id DESC LIMIT ?",
+                (STATUS_DONE, model, limit),
+            ).fetchall()
+            out = []
+            for row in rows:
+                lines = self._conn.execute(
+                    "SELECT idx, start_s, COALESCE(NULLIF(text_fixed, ''), text) AS text FROM segments"
+                    " WHERE recording_id = ? AND (text_fixed IS NULL OR text_fixed != '') ORDER BY idx",
+                    (row["id"],),
+                ).fetchall()
+                out.append({"id": row["id"], "chunks": text_chunks(row["title"], row["summary"], lines)})
+        return out
+
+    def mark_embedded(self, rec_id: int, model: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE recordings SET embedded_at = ?, embedded_model = ? WHERE id = ?",
+                (datetime.now().isoformat(timespec="seconds"), model, rec_id),
+            )
+            self._conn.commit()
+
+    def reset_embedded(self) -> None:
+        """The vector file is gone or was made with another model: make them again."""
+        with self._lock:
+            self._conn.execute("UPDATE recordings SET embedded_at = NULL, embedded_model = NULL")
+            self._conn.commit()
+
+    def recordings_by_id(
+        self,
+        ids: list[int],
+        kind: str | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        who: str | None = None,
+        starred: bool = False,
+        archived: bool = False,
+        min_importance: int | None = None,
+        category: str | None = None,
+    ) -> dict[int, dict[str, Any]]:
+        """The list rows of these recordings that also pass the panel's filters."""
+        if not ids:
+            return {}
+        where, args = _filters(kind, date_from, date_to, "", who, starred, archived, min_importance, category)
+        where.append(f"id IN ({','.join('?' * len(ids))})")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, name, kind, who, started_at, duration, status, progress, error,"
+                " title, summary, refined_at, starred, note, importance, importance_by, category,"
+                " archived, audio_deleted_at FROM recordings WHERE " + " AND ".join(where),
+                [*args, *ids],
+            ).fetchall()
+        return {r["id"]: dict(r) for r in rows}
 
     def category_counts(self, archived: bool = False) -> list[dict[str, Any]]:
         """How many recordings each category holds, for the panel's filter."""
@@ -1084,8 +1546,8 @@ class NoteDB:
             ).fetchone()
             if row is None:
                 return None
-            text = " ".join((text or "").split())[:MAX_EDIT]
-            if text and text != " ".join(row["text"].split()):
+            text = speaker_lines(" ".join((text or "").split())[:MAX_EDIT])
+            if text and " ".join(text.split()) != " ".join(row["text"].split()):
                 fixed: str | None = text
                 by: str | None = "user"
             else:
@@ -1259,6 +1721,30 @@ class NoteDB:
             )
             self._conn.commit()
             return cur.rowcount > 0
+
+
+def text_chunks(title: str | None, summary: str | None, lines: list[Any]) -> list[dict[str, Any]]:
+    """What meaning search reads of one recording: the title with the summary,
+    then the transcript in pieces of about CHUNK_CHARS (longer for a very long
+    recording, so that MAX_CHUNKS pieces cover all of it)."""
+    chunks: list[dict[str, Any]] = []
+    head = " ".join(part for part in (title, summary) if part)
+    if head:
+        chunks.append({"idx": None, "start_s": None, "text": head})
+    texts = [(row["idx"], row["start_s"], " ".join(strip_speakers(row["text"] or "").split())) for row in lines]
+    texts = [t for t in texts if t[2]]
+    total = sum(len(t[2]) for t in texts)
+    size = max(CHUNK_CHARS, -(-total // MAX_CHUNKS))
+    body = 0
+    current: dict[str, Any] | None = None
+    for idx, start, text in texts:
+        if current is None or (len(current["text"]) + len(text) > size and body < MAX_CHUNKS):
+            current = {"idx": idx, "start_s": start, "text": text}
+            chunks.append(current)
+            body += 1
+        else:
+            current["text"] += " " + text
+    return chunks
 
 
 def _filters(

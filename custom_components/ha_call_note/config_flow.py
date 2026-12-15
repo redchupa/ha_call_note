@@ -14,18 +14,27 @@ from homeassistant.helpers import selector
 from .const import (
     CONF_ACTIVE_END,
     CONF_ACTIVE_START,
+    CONF_CALENDAR_ENTITY,
     CONF_DB_DIR,
+    CONF_EMBED_MODEL,
+    CONF_EMBED_URL,
     CONF_FALLBACK_STT,
     CONF_FOLDERS,
     CONF_LANGUAGE,
+    CONF_NOTIFY,
+    CONF_NOTIFY_MIN,
+    CONF_PURGE_DAYS,
     CONF_SCAN_INTERVAL,
     CONF_STT_ENTITY,
     CONF_TODO_ENTITY,
     DEFAULT_ACTIVE_END,
     DEFAULT_ACTIVE_START,
+    DEFAULT_EMBED_MODEL,
     DEFAULT_LANGUAGE,
+    DEFAULT_NOTIFY_MIN,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    MIN_PURGE_DAYS,
 )
 from .engine import parse_folders
 from .scanner import unsafe_folder
@@ -75,6 +84,37 @@ def _schema(hass: HomeAssistant, current: dict[str, Any]) -> vol.Schema:
                 CONF_TODO_ENTITY,
                 description={"suggested_value": current.get(CONF_TODO_ENTITY)},
             ): selector.EntitySelector(selector.EntitySelectorConfig(domain="todo")),
+            # Optional: dated appointments found by the refine step become calendar events.
+            vol.Optional(
+                CONF_CALENDAR_ENTITY,
+                description={"suggested_value": current.get(CONF_CALENDAR_ENTITY)},
+            ): selector.EntitySelector(selector.EntitySelectorConfig(domain="calendar")),
+            # Optional: tell the owner about a new recording that matters.
+            vol.Optional(
+                CONF_NOTIFY, description={"suggested_value": current.get(CONF_NOTIFY)}
+            ): selector.TextSelector(),
+            vol.Required(
+                CONF_NOTIFY_MIN, default=current.get(CONF_NOTIFY_MIN, DEFAULT_NOTIFY_MIN)
+            ): selector.NumberSelector(
+                selector.NumberSelectorConfig(min=1, max=100, step=1, mode=selector.NumberSelectorMode.BOX)
+            ),
+            # 0 = never. Otherwise audio files are deleted this many days after
+            # their recording was put away.
+            vol.Required(
+                CONF_PURGE_DAYS, default=current.get(CONF_PURGE_DAYS, 0)
+            ): selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=0, max=3650, step=1, unit_of_measurement="d",
+                    mode=selector.NumberSelectorMode.BOX,
+                )
+            ),
+            # Optional: an embedding server on the owner's network, for meaning search.
+            vol.Optional(
+                CONF_EMBED_URL, description={"suggested_value": current.get(CONF_EMBED_URL)}
+            ): selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.URL)),
+            vol.Required(
+                CONF_EMBED_MODEL, default=current.get(CONF_EMBED_MODEL, DEFAULT_EMBED_MODEL)
+            ): str,
         }
     )
 
@@ -94,13 +134,24 @@ async def _validate(hass: HomeAssistant, user_input: dict[str, Any]) -> dict[str
         return {CONF_FOLDERS: "folder_not_found"}
     if await hass.async_add_executor_job(_unsafe_folders, user_input[CONF_FOLDERS], hass.config.config_dir):
         return {CONF_FOLDERS: "folder_not_allowed"}
+    url = (user_input.get(CONF_EMBED_URL) or "").strip()
+    if url and not url.startswith(("http://", "https://")):
+        return {CONF_EMBED_URL: "bad_url"}
+    target = (user_input.get(CONF_NOTIFY) or "").strip()
+    if target and not target.startswith("notify."):
+        return {CONF_NOTIFY: "bad_notify"}
+    if 0 < int(user_input.get(CONF_PURGE_DAYS) or 0) < MIN_PURGE_DAYS:
+        return {CONF_PURGE_DAYS: "purge_too_soon"}
     return {}
 
 
 def _normalize(user_input: dict[str, Any]) -> dict[str, Any]:
     data = dict(user_input)
-    for key in (CONF_SCAN_INTERVAL, CONF_ACTIVE_START, CONF_ACTIVE_END):
+    for key in (CONF_SCAN_INTERVAL, CONF_ACTIVE_START, CONF_ACTIVE_END, CONF_NOTIFY_MIN, CONF_PURGE_DAYS):
         data[key] = int(data[key])
+    for key in (CONF_EMBED_URL, CONF_NOTIFY, CONF_EMBED_MODEL):
+        if key in data:
+            data[key] = str(data[key]).strip()
     return data
 
 

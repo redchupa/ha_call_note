@@ -13,11 +13,20 @@ CONF_ACTIVE_END = "active_end"
 CONF_DB_DIR = "db_dir"
 CONF_TODO_ENTITY = "todo_entity"
 CONF_FALLBACK_STT = "fallback_stt_entity"
+CONF_CALENDAR_ENTITY = "calendar_entity"
+CONF_NOTIFY = "notify_target"
+CONF_NOTIFY_MIN = "notify_min_importance"
+CONF_PURGE_DAYS = "purge_days"
+CONF_EMBED_URL = "embed_url"
+CONF_EMBED_MODEL = "embed_model"
 
 DEFAULT_LANGUAGE = "ko"
 DEFAULT_SCAN_INTERVAL = 10  # minutes
 DEFAULT_ACTIVE_START = 0
 DEFAULT_ACTIVE_END = 0  # start == end means "any time"
+DEFAULT_NOTIFY_MIN = 76
+DEFAULT_EMBED_MODEL = "multilingual-e5-large"
+MIN_PURGE_DAYS = 7  # the put-away box is never emptied sooner than this
 
 AUDIO_EXTENSIONS = (".m4a", ".mp3", ".amr", ".3gp", ".aac", ".ogg", ".opus", ".wav", ".flac")
 
@@ -34,7 +43,7 @@ DEVICE_MANUFACTURER = "우*만"
 DEVICE_MODEL = "토스 1000-1261-7813"
 DEVICE_SW_VERSION = "커피 한잔은 사랑입니다"
 
-VERSION = "0.10.1"
+VERSION = "0.11.0"
 PANEL_URL = "call-note"
 PANEL_TITLE = "통화 노트"
 PANEL_ICON = "mdi:phone-message"

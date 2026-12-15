@@ -65,6 +65,44 @@ const esc = (value) =>
 
 const squash = (text) => String(text ?? "").replace(/\s+/g, "");
 
+// An engine that tells voices apart starts each turn with "[me] " or "[them] ".
+const SPEAKER_LABEL = { me: "나", them: "상대" };
+const SPEAKER_MARK = /(?:^|\s+)\[(me|them)\][ \t]*/g;
+const noSpeakers = (text) => String(text ?? "").replace(SPEAKER_MARK, " ").trim();
+const namedSpeakers = (text) =>
+  String(text ?? "")
+    .replace(SPEAKER_MARK, (_m, who) => `\n${SPEAKER_LABEL[who]}: `)
+    .trim();
+
+function speakerHtml(text, keyword) {
+  if (!/\[(me|them)\]/.test(text)) return highlight(text, keyword);
+  return String(text)
+    .split("\n")
+    .filter((line) => line.trim())
+    .map((line) => {
+      const m = /^\[(me|them)\]\s*/.exec(line);
+      if (!m) return `<div class="turn">${highlight(line, keyword)}</div>`;
+      return `<div class="turn ${m[1]}"><span class="sp">${SPEAKER_LABEL[m[1]]}</span>${highlight(line.slice(m[0].length), keyword)}</div>`;
+    })
+    .join("");
+}
+
+const RULE_LABEL = { archive: "항상 정리함으로", important: "항상 중요" };
+
+function ruleSelect(id, rule, by) {
+  const auto = rule && by === "auto" ? " (광고·스팸 3번이라 자동)" : "";
+  return `<select class="sel" id="${id}" title="이 상대(번호)의 녹음을 앞으로 어떻게 다룰지 정해요">
+    <option value="">상대 규칙 없음</option>
+    ${Object.entries(RULE_LABEL)
+      .map(([key, label]) => `<option value="${key}"${rule === key ? " selected" : ""}>${label}${rule === key ? auto : ""}</option>`)
+      .join("")}</select>`;
+}
+
+function fmtEvent(e) {
+  const day = (v) => `${Number(v.slice(5, 7))}/${Number(v.slice(8, 10))}${v.length > 10 ? ` ${v.slice(11, 16)}` : ""}`;
+  return `${day(e.start)}${e.end && e.end !== e.start ? ` ~ ${day(e.end)}` : ""}  ${e.title}`;
+}
+
 // One pattern for the whole phrase and for each word of it, spaces ignored.
 function keywordRegex(keyword) {
   const pattern = (word) => [...squash(word)].map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s*");
@@ -95,6 +133,7 @@ function highlight(text, keyword) {
 // A short window around the match: segments run up to 30 seconds, so showing
 // the whole segment plus its neighbours makes every result a wall of text.
 function snippet(hit, keyword, before = 50, after = 90) {
+  hit = { text: noSpeakers(hit.text), prev_text: noSpeakers(hit.prev_text), next_text: noSpeakers(hit.next_text) };
   const prev = hit.prev_text ? hit.prev_text + " " : "";
   const full = prev + hit.text + (hit.next_text ? " " + hit.next_text : "");
   const re = keywordRegex(keyword);
@@ -297,6 +336,17 @@ audio { width: 100%; }
 .line.focus { outline: 2px solid var(--cn-mark); outline-offset: -2px; }
 .line.failed .txt { opacity: .6; font-style: italic; }
 .line .txt { flex: 1; min-width: 0; }
+.turn + .turn { margin-top: 2px; }
+.turn .sp { display: inline-block; font-size: 11px; line-height: 1.5; padding: 0 7px; margin-right: 6px; border-radius: 9px;
+  background: rgba(127,127,127,.18); color: var(--cn-text2); vertical-align: 1px; }
+.turn.me .sp { background: var(--cn-primary); color: var(--cn-on-primary); }
+.person { padding: 12px 14px; margin-bottom: 10px; line-height: 1.6; }
+.person .pname { font-size: 16px; font-weight: 600; }
+.person .label { font-size: 12px; color: var(--cn-text2); margin-top: 8px; }
+.person ul { margin: 2px 0 0; padding-left: 20px; }
+.person .plink { background: none; border: 0; padding: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.person .plink:hover { text-decoration: underline; }
+.person .prow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
 .line button.ed { width: 28px; height: 28px; opacity: 0; flex: none; color: var(--cn-text2); }
 .line:hover button.ed, .line button.ed:focus { opacity: 1; }
 @media (hover: none) { .line button.ed { opacity: .55; } }
@@ -445,6 +495,7 @@ class HaCallNotePanel extends HTMLElement {
             <div class="mode" id="mode">
               <button data-mode="text" class="on" title="대본 내용에서 찾기">내용</button>
               <button data-mode="name" title="파일 이름·상대·제목에서 찾기">이름</button>
+              <button data-mode="mean" id="meanMode" title="낱말이 달라도 뜻이 가까운 녹음 찾기" hidden>뜻</button>
             </div>
             <input id="q" type="search" autocomplete="off" enterkeyhint="search">
             <button class="icon" id="clear" title="지우기" hidden><ha-icon icon="mdi:close"></ha-icon></button>
@@ -611,6 +662,9 @@ class HaCallNotePanel extends HTMLElement {
       this._$("glossMenu").hidden = true;
     });
     this._$("list").addEventListener("click", (ev) => this._onListClick(ev));
+    this._$("list").addEventListener("change", (ev) => {
+      if (ev.target.id === "personRule" && this._who) this._setRule(this._who, ev.target.value);
+    });
     this._applyLayout();
   }
 
@@ -620,7 +674,8 @@ class HaCallNotePanel extends HTMLElement {
 
   _setPlaceholder() {
     this._$("q").placeholder =
-      this._mode === "text" ? "대본에서 찾을 말 (예: 냉장고, 보일러 수리)" : "파일 이름·상대 이름·제목·요약·메모로 찾기";
+      { text: "대본에서 찾을 말 (예: 냉장고, 보일러 수리)", mean: "뜻으로 찾기 (예: 이사 날짜를 정한 통화)" }[this._mode] ||
+      "파일 이름·상대 이름·제목·요약·메모로 찾기";
   }
 
   _markPreset(name) {
@@ -673,6 +728,9 @@ class HaCallNotePanel extends HTMLElement {
       if (s.last_backup) parts.push(`백업 ${s.last_backup.slice(5).replace("-", "/")}`);
       const eng = { down: "⚠ 음성 인식 엔진이 꺼져 있어 기다리는 중", fallback: "⚠ 주 엔진이 꺼져 있어 최근 녹음만 예비 엔진으로 처리 중", storage: "⚠ 녹음 폴더를 읽을 수 없어 기다리는 중" }[s.engine?.state];
       if (eng) parts.push(eng);
+      if (s.engine?.purge_days) parts.push(`정리함 음성은 ${s.engine.purge_days}일 뒤 자동 삭제`);
+      const mean = this._$("meanMode");
+      if (mean) mean.hidden = !s.engine?.semantic;
       this._$("stats").textContent = parts.join(" · ");
     } catch (_err) {
       /* stats are decoration; the list shows the real error */
@@ -753,7 +811,7 @@ class HaCallNotePanel extends HTMLElement {
         <button class="chip" data-del="no">취소</button>`;
       return;
     }
-    const by = { user: "직접 정함", claude: "자동 판정", auto: "내용 없음" }[rec.importance_by] || "아직 판정 전";
+    const by = { user: "직접 정함", claude: "자동 판정", auto: "내용 없음", rule: "상대 규칙" }[rec.importance_by] || "아직 판정 전";
     const cats = Object.entries(CATEGORY_LABEL)
       .map(([key, label]) => `<option value="${key}"${rec.category === key ? " selected" : ""}>${label}</option>`)
       .join("");
@@ -774,6 +832,7 @@ class HaCallNotePanel extends HTMLElement {
       <span>/100 · ${by}</span>
       <select class="sel" id="catSet" title="통화 종류"><option value="">종류 없음</option>${cats}</select><span class="gap"></span>
       <button class="chip${rec.archived === 1 ? " on" : ""}" id="archBtn" title="목록과 검색에서 빼요. 정리함에서 다시 꺼낼 수 있어요">${rec.archived === 1 ? "정리함에서 꺼내기" : "정리함으로"}</button>
+      ${rec.who ? ruleSelect("ruleSet", rec.rule, rec.rule_by) : ""}
       ${rec.audio_deleted_at ? "" : `<button class="chip danger" data-del="ask">음성 파일 삭제</button>`}${parts}`;
   }
 
@@ -782,6 +841,12 @@ class HaCallNotePanel extends HTMLElement {
     const t = ev.target;
     if (!rec || !t) return;
     try {
+      if (t.id === "ruleSet") {
+        await this._setRule(rec.who, t.value);
+        this._detail.segments = null;
+        this._openDetail(rec.id, null, undefined, "");
+        return;
+      }
       if (t.id === "impNum") {
         const n = Math.round(Number(t.value));
         const importance = t.value.trim() === "" || !n ? 0 : Math.max(1, Math.min(100, n));
@@ -841,8 +906,60 @@ class HaCallNotePanel extends HTMLElement {
 
   // ---- people ---------------------------------------------------------
 
+  async _setRule(who, rule) {
+    try {
+      await this._ws({ type: `${DOMAIN}/set_rule`, who, rule });
+    } catch (err) {
+      this._$("note").textContent = `규칙을 저장하지 못했어요: ${err.message || err}`;
+      return;
+    }
+    this._refreshStats();
+    if (this._who === who) this._loadPerson();
+    this._run();
+  }
+
+  async _loadPerson() {
+    const who = this._who;
+    this._person = null;
+    if (!who) return;
+    try {
+      const person = await this._ws({ type: `${DOMAIN}/person`, who });
+      if (this._who !== who) return;
+      this._person = person;
+      this._showPerson();
+    } catch (_err) {
+      /* the list below still works without the card */
+    }
+  }
+
+  // One card about the chosen person, above their recordings.
+  _showPerson() {
+    const listEl = this._$("list");
+    listEl.querySelector(".person")?.remove();
+    const p = this._person;
+    if (!p || !this._who || p.who !== this._who || this._people) return;
+    const cats = (p.categories || []).map((c) => `${CATEGORY_LABEL[c.category] || c.category} ${c.n}`).join(" · ");
+    const link = (id, text) => `<button class="plink" data-rec="${id}">${esc(text)}</button>`;
+    const todos = (p.todos || []).length
+      ? `<div class="label">최근 통화에서 나온 할 일·약속</div><ul>${p.todos.map((t) => `<li>${link(t.recording_id, t.todo)} <span class="meta">${fmtDate(t.started_at)}</span></li>`).join("")}</ul>`
+      : "";
+    const recent = (p.recent || []).length
+      ? `<div class="label">최근 통화</div><ul>${p.recent.map((r) => `<li>${link(r.id, r.title)} <span class="meta">${fmtDate(r.started_at)}</span></li>`).join("")}</ul>`
+      : "";
+    const html = `<div class="card person">
+      <div class="pname">${esc(p.who)}</div>
+      <div class="meta">${p.count.toLocaleString()}번${p.total_s ? ` · 모두 ${fmtDuration(p.total_s)}` : ""} · ${fmtDate(p.first_at)} ~ ${fmtDate(p.last_at)}${p.archived ? ` · 정리함 ${p.archived}` : ""}</div>
+      ${cats ? `<div class="meta">${esc(cats)}</div>` : ""}
+      <div class="prow">${ruleSelect("personRule", p.rule, p.rule_by)}</div>
+      ${p.digest ? `<div class="label">이 상대와의 통화 요약</div><div>${esc(p.digest).replace(/\n/g, "<br>")}</div>` : ""}
+      ${todos}${recent}
+    </div>`;
+    listEl.insertAdjacentHTML("afterbegin", html);
+  }
+
   _setWho(name) {
     this._who = name;
+    this._loadPerson();
     const chip = this._$("whoChip");
     chip.hidden = !name;
     chip.textContent = name ? `${name} ✕` : "";
@@ -879,7 +996,7 @@ class HaCallNotePanel extends HTMLElement {
     const rows = people
       .map(
         (p, i) => `<button class="rec" data-person="${i}">
-          <div class="top"><span class="name">${esc(p.who)}</span><span class="badge">${p.count.toLocaleString()}번</span></div>
+          <div class="top"><span class="name">${esc(p.who)}</span>${p.rule ? `<span class="badge">${RULE_LABEL[p.rule] || ""}</span>` : ""}<span class="badge">${p.count.toLocaleString()}번</span></div>
           <div class="meta">최근 ${fmtDate(p.last_at)}${p.total_s ? ` · 모두 ${fmtDuration(p.total_s)}` : ""}</div>
         </button>`,
       )
@@ -1011,7 +1128,24 @@ class HaCallNotePanel extends HTMLElement {
   _run() {
     if (this._people) this._loadPeople();
     else if (this._mode === "text" && squash(this._query)) this._search();
+    else if (this._mode === "mean" && squash(this._query)) this._searchMeaning();
     else this._loadList(true);
+  }
+
+  async _searchMeaning() {
+    const token = ++this._loadToken;
+    this._hits = null;
+    this._$("list").innerHTML = `<div class="empty">뜻이 가까운 녹음을 찾는 중…</div>`;
+    try {
+      const res = await this._ws({ type: `${DOMAIN}/semantic_search`, query: this._query, ...this._filters() });
+      if (token !== this._loadToken) return;
+      this._recordings = res.recordings;
+      this._hasMore = false;
+      this._renderList();
+    } catch (err) {
+      const why = err.code === "server_down" ? "임베딩 서버가 응답하지 않아요. 서버가 켜져 있는지 확인해 주세요." : esc(err.message || err);
+      if (token === this._loadToken) this._$("list").innerHTML = `<div class="empty err">뜻으로 찾지 못했어요: ${why}</div>`;
+    }
   }
 
   async _loadList(reset) {
@@ -1055,6 +1189,11 @@ class HaCallNotePanel extends HTMLElement {
   }
 
   _renderList() {
+    this._renderListBody();
+    this._showPerson();
+  }
+
+  _renderListBody() {
     if (this._people) return; // the people view owns the list pane
     const listEl = this._$("list");
     const note = this._$("note");
@@ -1094,7 +1233,7 @@ class HaCallNotePanel extends HTMLElement {
     }
 
     note.textContent = this._recordings.length
-      ? `${this._mode === "name" && this._query ? "찾은" : "최근"} 녹음 ${this._recordings.length.toLocaleString()}${this._hasMore ? "+" : ""}개`
+      ? `${this._mode === "mean" && this._query ? "뜻이 가까운" : this._mode === "name" && this._query ? "찾은" : "최근"} 녹음 ${this._recordings.length.toLocaleString()}${this._hasMore ? "+" : ""}개`
       : "";
     if (!this._recordings.length) {
       listEl.innerHTML =
@@ -1105,7 +1244,7 @@ class HaCallNotePanel extends HTMLElement {
     }
     const rows = this._recordings
       .map(
-        (r) => `<button class="rec${r.id === selId ? " sel" : ""}" data-rec="${r.id}">
+        (r) => `<button class="rec${r.id === selId ? " sel" : ""}" data-rec="${r.id}"${r.score !== undefined && r.idx != null ? ` data-idx="${r.idx}" data-start="${r.start_s}"` : ""}>
           ${this._recHead(r, statusBadge(r))}
           <div class="meta">${esc(KIND_LABEL[r.kind] || "")} · ${fmtDate(r.started_at)}${r.duration ? ` · ${fmtDuration(r.duration)}` : ""}</div>
           ${r.note ? `<div class="meta">메모: ${esc(r.note.length > 60 ? r.note.slice(0, 60) + "…" : r.note)}</div>` : ""}
@@ -1221,6 +1360,7 @@ class HaCallNotePanel extends HTMLElement {
           <button class="chip" id="repGo">이 녹음에서 모두 바꾸기</button><div class="gl-msg" id="repMsg">보이는 대본에서 찾아 직접 고친 것으로 저장해요. 원문은 남아요.</div></div>
         ${rec.summary ? `<div class="sum"><div class="label">요약</div>${esc(rec.summary).replace(/\n/g, "<br>")}</div>` : ""}
         ${(rec.todos || []).length ? `<div class="sum"><div class="label">할 일</div><ul>${rec.todos.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></div>` : ""}
+        ${(rec.events || []).length ? `<div class="sum"><div class="label">일정</div><ul>${rec.events.map((e) => `<li>${esc(fmtEvent(e))}</li>`).join("")}</ul></div>` : ""}
         <div class="memo"><textarea id="memo" rows="1" maxlength="2000" placeholder="내 메모 (칸을 벗어나면 저장돼요)">${esc(rec.note || "")}</textarea></div>
         <div class="player">
           <audio id="audio" controls preload="metadata"></audio>
@@ -1351,7 +1491,7 @@ class HaCallNotePanel extends HTMLElement {
             : `<button class="icon ed" data-edit="${s.idx}" title="이 줄 직접 고치기"><ha-icon icon="mdi:pencil-outline"></ha-icon></button>`;
           const body = failedOnly
             ? `<span class="txt">${s.failed >= MAX_TRIES ? "이 부분은 알아듣지 못했어요" : "이 부분은 알아듣지 못해서 다시 시도할 예정이에요"}</span>`
-            : `<span class="txt">${highlight(text, keyword)}</span>`;
+            : `<span class="txt">${speakerHtml(text, keyword)}</span>`;
           return `<div class="line${s.idx === focusIdx ? " focus" : ""}${fixed ? " fixed" : ""}${byUser ? " user" : ""}${failedOnly ? " failed" : ""}" data-idx="${s.idx}" data-start="${s.start_s}"${tip}>
             <span class="time">${fmtTime(s.start_s)}</span>${body}${pencil}</div>`;
         })
@@ -1396,12 +1536,13 @@ class HaCallNotePanel extends HTMLElement {
     if (rec.title) out.push(`제목: ${rec.title}`);
     if (rec.summary) out.push("", "[요약]", rec.summary);
     if ((rec.todos || []).length) out.push("", "[할 일]", ...rec.todos.map((t) => `- ${t}`));
+    if ((rec.events || []).length) out.push("", "[일정]", ...rec.events.map((e) => `- ${fmtEvent(e)}`));
     if (rec.note) out.push("", "[메모]", rec.note);
     out.push("", "[대본]");
     for (const s of segments) {
       if (!this._prefs.raw && s.text_fixed === "") continue;
       const text = this._lineText(s);
-      if (text) out.push(`${fmtTime(s.start_s)}  ${text}`);
+      if (text) out.push(`${fmtTime(s.start_s)}  ${namedSpeakers(text).replace(/\n/g, "\n       ")}`);
     }
     return out.join("\n");
   }

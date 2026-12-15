@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import importlib.util
 import json
 import os
@@ -322,6 +322,7 @@ def test_old_database_gets_new_columns(tmp_path):
 
     conn = sqlite3.connect(path)
     for table, cols in db_mod._ADDED_COLUMNS.items():
+        conn.execute("DROP TRIGGER IF EXISTS trg_archived_at")
         for col in cols:
             conn.execute(f"ALTER TABLE {table} DROP COLUMN {col}")
     conn.commit()
@@ -954,3 +955,210 @@ def test_kept_backup_before_transcripts_are_replaced(store):
         store.backup(date(2026, 5, day))
     names = sorted(os.listdir(store.backup_dir))
     assert db_mod.KEEP_BEFORE_REDO in names and len(names) == db_mod.BACKUPS_KEPT + 1
+
+
+# ---- speakers, rules, people, events, notice, emptying, meaning search ------
+
+
+def test_speaker_marks_get_their_own_lines_and_stay_out_of_search(store):
+    rid = _done(
+        store, "/m/s.m4a", "call", "가", datetime(2026, 1, 2),
+        ["[me] 여보세요 [them] 네 냉장고 수리 기사입니다", "표시 없는 줄"],
+    )
+    seg = {s["idx"]: s for s in store.transcript(rid)}
+    assert seg[0]["text"] == "[me] 여보세요\n[them] 네 냉장고 수리 기사입니다"
+    assert store.get_recording(rid)["speakers"] == 1
+    assert store.stats()["speakers"] == 1
+    assert len(store.search("여보세요네냉장고")) == 1  # a mark between two turns does not split the words
+    assert store.search("them") == []
+    store.set_refined(rid, "수리", [(0, "[me] 여보세요 [them] 네, 냉장고 수리 기사입니다.")])
+    assert store.transcript(rid)[0]["text_fixed"] == "[me] 여보세요\n[them] 네, 냉장고 수리 기사입니다."
+    plain = _done(store, "/m/p.m4a", "call", "가", datetime(2026, 1, 3), ["그냥 말"])
+    assert store.get_recording(plain)["speakers"] is None
+
+
+def test_redo_can_take_recordings_without_speakers(store):
+    a = _done(store, "/m/a.m4a", "call", "가", datetime(2026, 1, 2), ["표시 없음"])
+    b = _done(store, "/m/b.m4a", "call", "가", datetime(2026, 1, 3), ["[me] 표시 있음"])
+    for rid in (a, b):
+        store.set_engine(rid, "stt.big")
+    assert store.mark_redo("stt.big", False) == 0
+    assert store.mark_redo("stt.big", False, speakers=True) == 1
+    assert store.mark_redo("stt.big", True, speakers=True) == 1
+    assert store.next_redo()["id"] == a
+
+
+def test_three_adverts_from_a_number_make_a_rule(store):
+    number = "02-000-0000"
+    ids = [
+        _done(store, f"/m/ad{i}.m4a", "call", number, datetime(2026, 1, i + 1), ["광고입니다"])
+        for i in range(3)
+    ]
+    for rid in ids[:2]:
+        store.set_refined(rid, "광고", [], importance=40, category="ad")
+    assert store.rules() == []
+    store.set_refined(ids[2], "광고", [], importance=40, category="ad")
+    assert [(r["who"], r["rule"], r["by"]) for r in store.rules()] == [(number, "archive", "auto")]
+    # The next recording from that number is put away as it arrives and needs no title.
+    new = _done(store, "/m/ad9.m4a", "call", number, datetime(2026, 2, 1), ["또 광고입니다"])
+    rec = store.get_recording(new)
+    assert (rec["archived"], rec["importance_by"], rec["rule"], rec["rule_by"]) == (1, "rule", "archive", "auto")
+    assert new not in [r["id"] for r in store.refine_queue()["recordings"]]
+    # A saved contact never gets an automatic rule.
+    for i in range(3):
+        rid = _done(store, f"/m/f{i}.m4a", "call", "홍길동", datetime(2026, 3, i + 1), ["보험 권유"])
+        store.set_refined(rid, "권유", [], importance=40, category="ad")
+    assert len(store.rules()) == 1
+    # The owner removes the rule: it does not come back by itself.
+    store.set_rule(number, None)
+    assert store.rules() == []
+    rec = store.get_recording(new)  # what the rule put away is back and waits for its title
+    assert (rec["archived"], rec["importance"], rec["refined_at"]) == (None, None, None)
+    assert new in [r["id"] for r in store.refine_queue()["recordings"]]
+    store.set_refined(new, "광고", [], importance=40, category="other")
+    again = _done(store, "/m/ad10.m4a", "call", number, datetime(2026, 2, 2), ["광고"])
+    store.set_refined(again, "광고", [], importance=40, category="ad")
+    assert store.rules() == []
+    assert store.get_recording(again)["archived"] is None
+
+
+def test_important_rule_lifts_and_keeps(store):
+    rid = _done(store, "/m/a.m4a", "call", "홍길동", datetime(2026, 1, 2), ["짧은 안부"])
+    store.set_refined(rid, "안부", [], importance=10, category="family")
+    assert store.get_recording(rid)["archived"] == 1
+    assert store.set_rule("홍길동", "important") == 1
+    rec = store.get_recording(rid)
+    assert (rec["importance"], rec["archived"], rec["rule"]) == (db_mod.IMPORTANT_FLOOR, None, "important")
+    new = _done(store, "/m/b.m4a", "call", "홍길동", datetime(2026, 1, 3), ["또 안부"])
+    store.set_refined(new, "안부", [], importance=12, category="family")
+    rec = store.get_recording(new)
+    assert (rec["importance"], rec["archived"]) == (db_mod.IMPORTANT_FLOOR, None)
+    assert {p["who"]: p["rule"] for p in store.people()}["홍길동"] == "important"
+
+
+def test_person_page_and_digest(store):
+    assert store.person("없는 사람") is None
+    a = _done(store, "/m/a.m4a", "call", "홍길동", datetime(2026, 1, 2), ["견적 이야기"])
+    b = _done(store, "/m/b.m4a", "call", "홍길동", datetime(2026, 1, 5), ["계약 이야기"])
+    assert store.people_queue() == []
+    store.set_refined(a, "견적", [], summary="견적을 받았다", todos=["견적서 확인"], importance=50, category="home")
+    store.set_refined(b, "계약", [], summary="계약하기로 했다", todos=["계약금 보내기"], importance=70, category="home")
+    queue = store.people_queue()
+    assert [p["who"] for p in queue] == ["홍길동"]
+    assert [c["title"] for c in queue[0]["calls"]] == ["계약", "견적"]
+    assert store.set_person_digest("홍길동", " 인테리어 업체. ")
+    assert not store.set_person_digest("없는 사람", "x")
+    assert store.people_queue() == []
+    page = store.person("홍길동")
+    assert (page["count"], page["digest"]) == (2, "인테리어 업체.")
+    assert [t["todo"] for t in page["todos"]] == ["계약금 보내기", "견적서 확인"]
+    assert [r["title"] for r in page["recent"]] == ["계약", "견적"]
+    assert page["categories"] == [{"category": "home", "n": 2}]
+
+
+def test_events_are_cleaned_and_claimed_once(store):
+    now = datetime.now()
+    soon = (now.date() + timedelta(days=3)).isoformat()
+    past = (now.date() - timedelta(days=3)).isoformat()
+    rid = _done(store, "/m/a.m4a", "call", "가", now, ["목요일에 방문"])
+    store.set_refined(
+        rid, "방문", [],
+        events=[
+            {"title": " 기사   방문 ", "start": soon + "T14:00:00+09:00", "end": soon + "T16:00"},
+            {"title": "지난 일", "start": past},
+            {"title": "날짜가 아님", "start": "다음 주"},
+            {"title": "", "start": soon},
+        ],
+    )
+    assert store.get_recording(rid)["events"] == [
+        {"title": "기사 방문", "start": soon + "T14:00", "end": soon + "T16:00"},
+        {"title": "지난 일", "start": past},
+    ]
+    assert [e["title"] for e in store.claim_events(rid)] == ["기사 방문"]
+    assert store.claim_events(rid) == []
+    old = _done(store, "/m/old.m4a", "call", "가", now - timedelta(days=400), ["옛 통화"])
+    store.set_refined(old, "옛 통화", [], events=[{"title": "먼 훗날", "start": "2999-01-01"}])
+    assert store.claim_events(old) == []  # refining an old call adds nothing to the calendar
+    assert store.recent(rid, 30) and not store.recent(old, 30)
+
+
+def test_notice_only_once_for_recent_important(store):
+    now = datetime.now()
+    hot = _done(store, "/m/a.m4a", "call", "가", now, ["계약 이야기"])
+    low = _done(store, "/m/b.m4a", "call", "가", now, ["안부"])
+    old = _done(store, "/m/c.m4a", "call", "가", now - timedelta(days=30), ["옛 계약"])
+    store.set_refined(hot, "계약", [], todos=["계약금 보내기"], importance=80)
+    store.set_refined(low, "안부", [], importance=40)
+    store.set_refined(old, "옛 계약", [], importance=90)
+    notice = store.claim_notice(hot, 76)
+    assert (notice["title"], notice["todos"]) == ("계약", ["계약금 보내기"])
+    assert store.claim_notice(hot, 76) is None
+    assert store.claim_notice(low, 76) is None
+    assert store.claim_notice(old, 76) is None
+
+
+def test_put_away_audio_is_listed_only_after_its_days(store):
+    a = _done(store, "/m/a.m4a", "call", "가", datetime(2026, 1, 2), ["광고"])
+    star = _done(store, "/m/b.m4a", "call", "가", datetime(2026, 1, 3), ["광고"])
+    memo = _done(store, "/m/c.m4a", "call", "가", datetime(2026, 1, 4), ["광고"])
+    keep = _done(store, "/m/d.m4a", "call", "가", datetime(2026, 1, 5), ["보관"])
+    for rid in (a, star, memo):
+        store.set_mark(rid, archived=True)
+    store.set_mark(star, starred=True)
+    store.set_mark(memo, note="남겨 둘 것")
+    assert store.get_recording(a)["archived_at"]  # set by the trigger
+    assert store.purgeable_audio(0) == []
+    assert store.purgeable_audio(7) == []  # put away just now
+    long_ago = (datetime.now() - timedelta(days=40)).isoformat(timespec="seconds")
+    store._conn.execute("UPDATE recordings SET archived_at = ?", (long_ago,))
+    assert [r["id"] for r in store.purgeable_audio(30)] == [a]
+    assert store.purgeable_audio(60) == []
+    assert keep not in [r["id"] for r in store.purgeable_audio(1)]
+    # Taken out and put away again: the count-down starts over.
+    store.set_mark(a, archived=False)
+    store.set_mark(a, archived=True)
+    assert store.purgeable_audio(30) == []
+
+
+def test_text_chunks_cover_a_long_recording():
+    lines = [{"idx": i, "start_s": i * 30.0, "text": "[me] " + "가나다라마 " * 40} for i in range(100)]
+    chunks = db_mod.text_chunks("제목", "요약", lines)
+    assert chunks[0] == {"idx": None, "start_s": None, "text": "제목 요약"}
+    assert len(chunks) <= db_mod.MAX_CHUNKS + 1
+    assert chunks[1]["idx"] == 0 and "[me]" not in chunks[1]["text"]
+    assert sum(len(c["text"]) for c in chunks[1:]) >= 100 * 230  # nothing left out
+    assert db_mod.text_chunks(None, None, []) == []
+
+
+def test_embed_queue_and_vector_search(store, tmp_path):
+    np = pytest.importorskip("numpy")
+    semantic = _load("semantic")
+    a = _done(store, "/m/a.m4a", "call", "가", datetime(2026, 1, 2), ["이사 날짜를 정했다"])
+    b = _done(store, "/m/b.m4a", "voice", None, datetime(2026, 1, 3), ["장 볼 것"])
+    gone = _done(store, "/m/c.m4a", "call", "가", datetime(2026, 1, 4), ["광고"])
+    store.set_mark(gone, archived=True)
+    queue = store.embed_queue("m1")
+    assert [r["id"] for r in queue] == [b, a]
+    vectors = semantic.VectorStore(semantic.vectors_path(store.backup_dir))
+    assert vectors.model() is None
+    vectors.reset("m1")
+    axis = {a: [1.0, 0.0, 0.0], b: [0.0, 1.0, 0.0]}
+    for rec in queue:
+        vectors.save(rec["id"], [(c["idx"], c["start_s"], semantic.pack(axis[rec["id"]])) for c in rec["chunks"]])
+        store.mark_embedded(rec["id"], "m1")
+    assert store.embed_queue("m1") == []
+    assert (vectors.model(), vectors.count(), store.stats()["embedded"]) == ("m1", 2, 2)
+    hits = vectors.search([0.9, 0.1, 0.0])
+    assert [h["recording_id"] for h in hits] == [a, b]
+    assert hits[0]["score"] > 0.9 and hits[0]["idx"] == 0
+    rows = store.recordings_by_id([h["recording_id"] for h in hits], kind="call")
+    assert list(rows) == [a]
+    assert vectors.search([1.0, 0.0]) == []  # a vector of another size matches nothing
+    # A new title makes the vectors old; another model makes all of them old.
+    store.set_refined(a, "이사", [])
+    store._conn.execute("UPDATE recordings SET embedded_at = '2000-01-01T00:00:00' WHERE id = ?", (a,))
+    assert [r["id"] for r in store.embed_queue("m1")] == [a]
+    assert {r["id"] for r in store.embed_queue("m2")} == {a, b}
+    store.reset_embedded()
+    assert len(store.embed_queue("m1")) == 2
+    vectors.close()

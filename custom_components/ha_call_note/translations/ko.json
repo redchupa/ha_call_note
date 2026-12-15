@@ -13,21 +13,36 @@
           "active_end": "처리 종료 시각 (시)",
           "db_dir": "대본 DB 저장 폴더",
           "todo_entity": "할 일을 넣을 목록 (선택)",
-          "fallback_stt_entity": "예비 음성 인식 엔티티 (선택)"
+          "fallback_stt_entity": "예비 음성 인식 엔티티 (선택)",
+          "calendar_entity": "일정을 넣을 캘린더 (선택)",
+          "notify_target": "중요 통화 알림 받을 곳 (선택)",
+          "notify_min_importance": "알림을 보낼 최소 중요도",
+          "purge_days": "정리함 자동 비우기 (일)",
+          "embed_url": "의미 검색용 임베딩 서버 주소 (선택)",
+          "embed_model": "임베딩 모델 이름"
         },
         "data_description": {
           "stt_entity": "Whisper 앱 같은 로컬 엔진을 고르세요. 클라우드 엔진을 고르면 녹음이 집 밖으로 전송됩니다.",
           "folders": "예: /media/recordings. 하위 폴더도 함께 확인합니다.",
           "active_start": "시작과 종료를 같은 값으로 두면 시간 제한 없이 처리합니다.",
           "db_dir": "대본이 여기에 저장됩니다. 이 폴더가 백업에 포함되면 대본도 백업에 들어갑니다.",
-          "fallback_stt_entity": "위 엔진이 꺼져 있을 때 최근 7일 녹음만 이 엔진으로 먼저 받아씁니다. 위 엔진이 돌아오면 다시 받아씁니다."
+          "fallback_stt_entity": "위 엔진이 꺼져 있을 때 최근 7일 녹음만 이 엔진으로 먼저 받아씁니다. 위 엔진이 돌아오면 다시 받아씁니다.",
+          "calendar_entity": "다듬기에서 찾은 날짜 있는 약속을 이 캘린더에 넣습니다. 최근 30일 녹음의, 아직 지나지 않은 날짜만 넣습니다.",
+          "notify_target": "예: notify.mobile_app_my_phone. 최근 3일 안의 녹음이 아래 점수 이상으로 판정되면 제목과 할 일을 보냅니다. 휴대폰 알림은 제조사의 알림 서버를 거칩니다.",
+          "notify_min_importance": "1~100. 기본 76 (꼭 보관).",
+          "purge_days": "0이면 끕니다. 정리함에 들어간 지 이 날수가 지난 녹음의 음성 파일을 자동으로 지웁니다. 대본은 남습니다. 별표·메모·직접 점수를 준 녹음은 지우지 않습니다. 지운 파일은 되돌릴 수 없습니다. 7일 이상만 됩니다.",
+          "embed_url": "내 네트워크 안의 서버만 쓰세요. 대본이 이 주소로 전송됩니다. OpenAI 형식(/v1/embeddings)에 답하는 서버면 됩니다.",
+          "embed_model": "서버에 그대로 전달됩니다. 바꾸면 벡터를 처음부터 다시 만듭니다."
         }
       }
     },
     "error": {
       "no_folders": "폴더를 하나 이상 입력하세요.",
       "folder_not_found": "없는 폴더가 있습니다.",
-      "folder_not_allowed": "이 폴더는 쓸 수 없습니다. Home Assistant 설정 폴더나 시스템 폴더는 녹음 폴더로 지정할 수 없습니다."
+      "folder_not_allowed": "이 폴더는 쓸 수 없습니다. Home Assistant 설정 폴더나 시스템 폴더는 녹음 폴더로 지정할 수 없습니다.",
+      "bad_url": "http:// 또는 https:// 로 시작하는 주소를 넣으세요.",
+      "bad_notify": "notify. 로 시작하는 이름을 넣으세요.",
+      "purge_too_soon": "7일 이상으로 넣거나 0으로 끄세요."
     },
     "abort": {
       "single_instance_allowed": "통화 노트는 이미 설정되어 있습니다."
@@ -46,17 +61,32 @@
           "active_end": "처리 종료 시각 (시)",
           "db_dir": "대본 DB 저장 폴더",
           "todo_entity": "할 일을 넣을 목록 (선택)",
-          "fallback_stt_entity": "예비 음성 인식 엔티티 (선택)"
+          "fallback_stt_entity": "예비 음성 인식 엔티티 (선택)",
+          "calendar_entity": "일정을 넣을 캘린더 (선택)",
+          "notify_target": "중요 통화 알림 받을 곳 (선택)",
+          "notify_min_importance": "알림을 보낼 최소 중요도",
+          "purge_days": "정리함 자동 비우기 (일)",
+          "embed_url": "의미 검색용 임베딩 서버 주소 (선택)",
+          "embed_model": "임베딩 모델 이름"
         },
         "data_description": {
-          "fallback_stt_entity": "위 엔진이 꺼져 있을 때 최근 7일 녹음만 이 엔진으로 먼저 받아씁니다. 위 엔진이 돌아오면 다시 받아씁니다."
+          "fallback_stt_entity": "위 엔진이 꺼져 있을 때 최근 7일 녹음만 이 엔진으로 먼저 받아씁니다. 위 엔진이 돌아오면 다시 받아씁니다.",
+          "calendar_entity": "다듬기에서 찾은 날짜 있는 약속을 이 캘린더에 넣습니다. 최근 30일 녹음의, 아직 지나지 않은 날짜만 넣습니다.",
+          "notify_target": "예: notify.mobile_app_my_phone. 최근 3일 안의 녹음이 아래 점수 이상으로 판정되면 제목과 할 일을 보냅니다. 휴대폰 알림은 제조사의 알림 서버를 거칩니다.",
+          "notify_min_importance": "1~100. 기본 76 (꼭 보관).",
+          "purge_days": "0이면 끕니다. 정리함에 들어간 지 이 날수가 지난 녹음의 음성 파일을 자동으로 지웁니다. 대본은 남습니다. 별표·메모·직접 점수를 준 녹음은 지우지 않습니다. 지운 파일은 되돌릴 수 없습니다. 7일 이상만 됩니다.",
+          "embed_url": "내 네트워크 안의 서버만 쓰세요. 대본이 이 주소로 전송됩니다. OpenAI 형식(/v1/embeddings)에 답하는 서버면 됩니다.",
+          "embed_model": "서버에 그대로 전달됩니다. 바꾸면 벡터를 처음부터 다시 만듭니다."
         }
       }
     },
     "error": {
       "no_folders": "폴더를 하나 이상 입력하세요.",
       "folder_not_found": "없는 폴더가 있습니다.",
-      "folder_not_allowed": "이 폴더는 쓸 수 없습니다. Home Assistant 설정 폴더나 시스템 폴더는 녹음 폴더로 지정할 수 없습니다."
+      "folder_not_allowed": "이 폴더는 쓸 수 없습니다. Home Assistant 설정 폴더나 시스템 폴더는 녹음 폴더로 지정할 수 없습니다.",
+      "bad_url": "http:// 또는 https:// 로 시작하는 주소를 넣으세요.",
+      "bad_notify": "notify. 로 시작하는 이름을 넣으세요.",
+      "purge_too_soon": "7일 이상으로 넣거나 0으로 끄세요."
     }
   },
   "entity": {

@@ -15,6 +15,9 @@ The token is never printed.
   python call_note_refine.py push 123 answer.json  -> stores title, summary, to-dos and corrections,
                                                       deletes both files
   python call_note_refine.py clear 123             -> forget title + corrections (raw text stays)
+  python call_note_refine.py people [--limit 5]    -> writes what the calls with each person were
+                                                      about (people whose page needs writing)
+  python call_note_refine.py person-push page.json -> stores {"who": ..., "digest": ...}, deletes the file
 """
 
 from __future__ import annotations
@@ -36,6 +39,8 @@ MAX_TITLE = 120
 MAX_SUMMARY = 600
 MAX_TODOS = 10
 MAX_TODO = 200
+MAX_EVENTS = 10
+MAX_DIGEST = 1500
 
 
 def load_env(path: str) -> dict[str, str]:
@@ -147,6 +152,8 @@ async def cmd_source(ha: HomeAssistant, args: argparse.Namespace) -> None:
         f" | length {clock(rec.get('duration') or 0)} | other party {rec.get('who') or '-'}",
         "# idx<TAB>time<TAB>raw STT text",
     ]
+    if rec.get("speakers"):
+        lines.insert(1, "# [me] = the owner of the phone, [them] = the other party (guessed from the voice; can be wrong)")
     glossary = (await ha.call("glossary_list"))["entries"]
     if glossary:
         # Words the owner already told Call Note about: they are fixed without a "fixes" entry.
@@ -200,6 +207,17 @@ def read_answer(path: Path) -> dict[str, Any]:
         answer["importance"] = max(1, min(100, int(data["importance"])))
     if data.get("category") in CATEGORIES:
         answer["category"] = data["category"]
+    events = []
+    for event in data.get("events") or []:
+        title = " ".join(str(event.get("title", "")).split())[:MAX_TITLE]
+        start = str(event.get("start", "")).strip()
+        if title and start:
+            item = {"title": title, "start": start}
+            if event.get("end"):
+                item["end"] = str(event["end"]).strip()
+            events.append(item)
+    if events:
+        answer["events"] = events[:MAX_EVENTS]
     return answer
 
 
@@ -212,6 +230,8 @@ async def cmd_push(ha: HomeAssistant, args: argparse.Namespace) -> None:
         f" + summary {'yes' if answer.get('summary') else 'no'}"
         f" + {len(answer.get('todos', []))} to-dos ({res.get('todos_added', 0)} sent to the to-do list)"
         f" + importance {answer.get('importance', '-')} ({answer.get('category', '-')})"
+        f" + {len(answer.get('events', []))} dated ({res.get('events_added', 0)} sent to the calendar)"
+        f"{' + notified' if res.get('notified') else ''}"
     )
     if not args.keep:
         # Transcripts are private: do not leave copies lying around on this PC.
@@ -228,8 +248,40 @@ async def cmd_score(ha: HomeAssistant, args: argparse.Namespace) -> None:
 
 
 async def cmd_redo(ha: HomeAssistant, args: argparse.Namespace) -> None:
-    res = await ha.call("retranscribe", confirm=args.go)
+    res = await ha.call("retranscribe", confirm=args.go, speakers=args.speakers)
     print(f"{'queued' if res['queued'] else 'would queue'}: {res['count']} recordings")
+
+
+async def cmd_people(ha: HomeAssistant, args: argparse.Namespace) -> None:
+    res = await ha.call("people_queue", limit=args.limit)
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    out = WORK_DIR / "people.txt"
+    lines = []
+    for person in res["people"]:
+        lines.append(f"## {person['who']}")
+        for call in person["calls"]:
+            summary = " ".join((call.get("summary") or "").split())
+            lines.append(
+                f"- {call['started_at'][:10]} | {clock(call.get('duration') or 0)} | {call.get('category') or '-'}"
+                f" | importance {call.get('importance') or '-'} | {call.get('title') or ''} | {summary}"
+            )
+            lines.extend(f"    to-do: {todo}" for todo in call.get("todos") or [])
+        lines.append("")
+    out.write_text("\n".join(lines), encoding="utf-8")
+    print(f"file: {out}")
+    print(f"people: {len(res['people'])}")
+
+
+async def cmd_person_push(ha: HomeAssistant, args: argparse.Namespace) -> None:
+    path = Path(args.answer)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    pages = data if isinstance(data, list) else [data]
+    for page in pages:
+        await ha.call("set_person_digest", who=str(page["who"]), digest=str(page.get("digest") or "")[:MAX_DIGEST])
+    print(f"stored: {len(pages)} pages")
+    if not args.keep:
+        path.unlink(missing_ok=True)
+        (WORK_DIR / "people.txt").unlink(missing_ok=True)
 
 
 async def cmd_clear(ha: HomeAssistant, args: argparse.Namespace) -> None:
@@ -259,13 +311,19 @@ async def main() -> None:
     p.add_argument("--keep", action="store_true", help="keep the answer and transcript files")
     p = sub.add_parser("redo", help="transcribe again what an earlier STT engine wrote")
     p.add_argument("--go", action="store_true", help="queue them; without it only count")
+    p.add_argument("--speakers", action="store_true", help="also the ones written before the engine could tell voices apart")
+    p = sub.add_parser("people", help="people whose page needs writing, with what their calls were about")
+    p.add_argument("--limit", type=int, default=5)
+    p = sub.add_parser("person-push")
+    p.add_argument("answer")
+    p.add_argument("--keep", action="store_true")
     p = sub.add_parser("clear")
     p.add_argument("id", type=int)
     args = parser.parse_args()
 
     url, token = connection(args.env)
     async with HomeAssistant(url, token) as ha:
-        await {"queue": cmd_queue, "source": cmd_source, "push": cmd_push, "clear": cmd_clear, "score": cmd_score, "redo": cmd_redo}[args.cmd](ha, args)
+        await {"queue": cmd_queue, "source": cmd_source, "push": cmd_push, "clear": cmd_clear, "score": cmd_score, "redo": cmd_redo, "people": cmd_people, "person-push": cmd_person_push}[args.cmd](ha, args)
 
 
 if __name__ == "__main__":

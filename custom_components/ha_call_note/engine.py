@@ -30,13 +30,18 @@ from .const import (
     AUDIO_EXTENSIONS,
     CONF_ACTIVE_END,
     CONF_ACTIVE_START,
+    CONF_EMBED_MODEL,
+    CONF_EMBED_URL,
     CONF_FALLBACK_STT,
     CONF_FOLDERS,
     CONF_LANGUAGE,
+    CONF_PURGE_DAYS,
     CONF_SCAN_INTERVAL,
     CONF_STT_ENTITY,
     DEFAULT_ACTIVE_END,
     DEFAULT_ACTIVE_START,
+    DEFAULT_EMBED_MODEL,
+    MIN_PURGE_DAYS,
     DEFAULT_LANGUAGE,
     DEFAULT_SCAN_INTERVAL,
     EVENT_TRANSCRIBED,
@@ -94,6 +99,11 @@ class CallNoteEngine:
         self.scan_interval = int(conf.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)) * 60
         self.active_start = int(conf.get(CONF_ACTIVE_START, DEFAULT_ACTIVE_START))
         self.active_end = int(conf.get(CONF_ACTIVE_END, DEFAULT_ACTIVE_END))
+        self.purge_days = int(conf.get(CONF_PURGE_DAYS) or 0)
+        self.embed_url: str = (conf.get(CONF_EMBED_URL) or "").strip()
+        self.embed_model: str = (conf.get(CONF_EMBED_MODEL) or DEFAULT_EMBED_MODEL).strip()
+        self.vectors: Any | None = None  # semantic.VectorStore once meaning search is on
+        self._embed_warned = False
         self._wake = asyncio.Event()
         self._scan_lock = asyncio.Lock()
         self._down_since: datetime | None = None  # the chosen engine stopped answering then
@@ -111,6 +121,10 @@ class CallNoteEngine:
         self.entry.async_create_background_task(
             self.hass, self._worker_loop(), "ha_call_note worker"
         )
+        if self.embed_url.startswith(("http://", "https://")):
+            self.entry.async_create_background_task(
+                self.hass, self._embed_loop(), "ha_call_note embed"
+            )
 
     def wake(self) -> None:
         self._wake.set()
@@ -140,7 +154,95 @@ class CallNoteEngine:
                     _LOGGER.info("Kept a copy of the notes database from before the re-transcription")
             except Exception:
                 _LOGGER.exception("Backup of the notes database failed")
+            try:
+                await self._purge()
+            except Exception:
+                _LOGGER.exception("Emptying the put-away box failed")
             await asyncio.sleep(self.scan_interval)
+
+    async def _purge(self) -> None:
+        """The owner's option: delete the audio of recordings that were put away
+        long enough ago. Off unless a number of days is set. Transcripts stay."""
+        if self.purge_days < MIN_PURGE_DAYS or self._storage_down:
+            return
+        rows = await self.hass.async_add_executor_job(self.db.purgeable_audio, self.purge_days)
+        count = 0
+        for row in rows:
+            freed = await self.hass.async_add_executor_job(delete_file, row["path"], self.folders)
+            if not freed:  # refused, failed, or not there (the folder may be unmounted)
+                continue
+            await self.hass.async_add_executor_job(self.db.mark_audio_deleted, row["id"])
+            count += 1
+        if count:
+            _LOGGER.info(
+                "Deleted %d audio files put away more than %d days ago (option set by the owner)",
+                count, self.purge_days,
+            )
+            self._notify()
+
+    # ---- meaning search ---------------------------------------------------
+
+    async def _embed_loop(self) -> None:
+        """Make vectors for finished recordings with the owner's embedding server."""
+        try:
+            from . import semantic  # noqa: PLC0415  (needs numpy)
+        except ImportError:
+            _LOGGER.warning("Meaning search is off: numpy is not available")
+            return
+        path = semantic.vectors_path(self.db.backup_dir)
+        store = await self.hass.async_add_executor_job(semantic.VectorStore, path)
+        self.entry.async_on_unload(store.close)
+        if await self.hass.async_add_executor_job(store.model) != self.embed_model:
+            await self.hass.async_add_executor_job(store.reset, self.embed_model)
+            await self.hass.async_add_executor_job(self.db.reset_embedded)
+        elif await self.hass.async_add_executor_job(store.count) == 0:
+            await self.hass.async_add_executor_job(self.db.reset_embedded)
+        self.vectors = store
+        while True:
+            try:
+                queue = await self.hass.async_add_executor_job(self.db.embed_queue, self.embed_model)
+                if not queue:
+                    await asyncio.sleep(300)
+                    continue
+                for rec in queue:
+                    chunks = rec["chunks"]
+                    rows = []
+                    if chunks:
+                        vectors = await semantic.embed(
+                            self.hass, self.embed_url, self.embed_model,
+                            [c["text"] for c in chunks], "document",
+                        )
+                        rows = [
+                            (c["idx"], c["start_s"], semantic.pack(v)) for c, v in zip(chunks, vectors)
+                        ]
+                    await self.hass.async_add_executor_job(store.save, rec["id"], rows)
+                    await self.hass.async_add_executor_job(self.db.mark_embedded, rec["id"], self.embed_model)
+                    await asyncio.sleep(0.2)
+                if self._embed_warned:
+                    self._embed_warned = False
+                    _LOGGER.warning("The embedding server answers again")
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # the server is on another machine and may be off
+                if not self._embed_warned:
+                    self._embed_warned = True
+                    _LOGGER.warning(
+                        "The embedding server does not answer (%s); meaning search waits", type(err).__name__
+                    )
+                await asyncio.sleep(300)
+
+    async def semantic_search(self, query: str, **filters: Any) -> list[dict[str, Any]]:
+        """Recordings closest in meaning to the query that pass the filters."""
+        if self.vectors is None:
+            return []
+        from . import semantic  # noqa: PLC0415
+
+        vector = (await semantic.embed(self.hass, self.embed_url, self.embed_model, [query], "query"))[0]
+        hits = await self.hass.async_add_executor_job(self.vectors.search, vector)
+        rows = await self.hass.async_add_executor_job(
+            lambda: self.db.recordings_by_id([h["recording_id"] for h in hits], **filters)
+        )
+        return [{**rows[h["recording_id"]], **h} for h in hits if h["recording_id"] in rows]
 
     async def async_scan(self) -> int:
         """Register new, fully uploaded files. Returns how many were added."""
@@ -204,7 +306,12 @@ class CallNoteEngine:
         else:
             state = "fallback" if self._fallback_ready() else "down"
         since = self._down_since.isoformat(timespec="seconds") if self._down_since else None
-        return {"state": state, "since": since}
+        return {
+            "state": state,
+            "since": since,
+            "semantic": self.vectors is not None,
+            "purge_days": self.purge_days if self.purge_days >= MIN_PURGE_DAYS else 0,
+        }
 
     def _down_seconds(self) -> float:
         if self._down_since is None:

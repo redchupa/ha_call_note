@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timedelta
 import logging
 from typing import Any
 
@@ -12,8 +12,17 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from .const import CONF_FOLDERS, CONF_TODO_ENTITY, DOMAIN, SIGNAL_UPDATED
-from .db import CATEGORIES, IMPORTANCE_PARTS
+from .const import (
+    CONF_CALENDAR_ENTITY,
+    CONF_FOLDERS,
+    CONF_NOTIFY,
+    CONF_NOTIFY_MIN,
+    CONF_TODO_ENTITY,
+    DEFAULT_NOTIFY_MIN,
+    DOMAIN,
+    SIGNAL_UPDATED,
+)
+from .db import CATEGORIES, IMPORTANCE_PARTS, MAX_DIGEST
 from .scanner import delete_file
 
 _LOGGER = logging.getLogger(__name__)
@@ -41,6 +50,12 @@ def async_register(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_glossary_list)
     websocket_api.async_register_command(hass, ws_glossary_set)
     websocket_api.async_register_command(hass, ws_glossary_delete)
+    websocket_api.async_register_command(hass, ws_person)
+    websocket_api.async_register_command(hass, ws_set_rule)
+    websocket_api.async_register_command(hass, ws_rules)
+    websocket_api.async_register_command(hass, ws_people_queue)
+    websocket_api.async_register_command(hass, ws_set_person_digest)
+    websocket_api.async_register_command(hass, ws_semantic_search)
 
 
 def _date(value: Any) -> date:
@@ -239,6 +254,19 @@ async def ws_set_importance(hass: HomeAssistant, connection: websocket_api.Activ
         vol.Optional("importance"): _IMPORTANCE,
         vol.Optional("category"): vol.In(CATEGORIES),
         vol.Optional("importance_parts"): _PARTS,
+        # Dated appointments: {"title", "start": date or date-time, "end" (optional)}
+        vol.Optional("events"): vol.All(
+            [
+                vol.Schema(
+                    {
+                        vol.Required("title"): vol.All(str, vol.Length(max=300)),
+                        vol.Required("start"): vol.All(str, vol.Length(max=40)),
+                        vol.Optional("end"): vol.All(str, vol.Length(max=40)),
+                    }
+                )
+            ],
+            vol.Length(max=20),
+        ),
     }
 )
 @websocket_api.async_response
@@ -258,16 +286,93 @@ async def ws_set_refined(hass: HomeAssistant, connection: websocket_api.ActiveCo
         msg.get("importance"),
         msg.get("category"),
         msg.get("importance_parts"),
+        msg.get("events"),
     )
     if count is None or before is None:
         connection.send_error(msg["id"], "not_found", "Unknown recording")
         return
     added = 0
-    if not before["todos"]:  # only the first time, so refining again adds no duplicates
+    # Only the first time, so refining again adds no duplicates; and only for a
+    # recent recording, so working through years of old calls does not fill the list.
+    recent = await hass.async_add_executor_job(db.recent, msg["recording_id"], RECENT_DAYS)
+    if not before["todos"] and recent:
         after = await hass.async_add_executor_job(db.get_recording, msg["recording_id"])
         added = await _add_todos(hass, after["todos"] if after else [])
+    events = await _add_events(hass, db, msg["recording_id"])
+    notified = await _announce(hass, db, msg["recording_id"])
     async_dispatcher_send(hass, SIGNAL_UPDATED)
-    connection.send_result(msg["id"], {"corrected_segments": count, "todos_added": added})
+    connection.send_result(
+        msg["id"],
+        {"corrected_segments": count, "todos_added": added, "events_added": events, "notified": notified},
+    )
+
+
+RECENT_DAYS = 30
+
+
+def _conf(hass: HomeAssistant) -> dict[str, Any]:
+    entries = hass.config_entries.async_loaded_entries(DOMAIN)
+    return {**entries[0].data, **entries[0].options} if entries else {}
+
+
+async def _add_events(hass: HomeAssistant, db: Any, rec_id: int) -> int:
+    """Put dated appointments in the calendar chosen in the options, when one is chosen."""
+    entity_id = _conf(hass).get(CONF_CALENDAR_ENTITY)
+    if not entity_id:
+        return 0
+    events = await hass.async_add_executor_job(db.claim_events, rec_id, RECENT_DAYS)
+    if not events:
+        return 0
+    rec = await hass.async_add_executor_job(db.get_recording, rec_id)
+    note = f"통화 노트 · {(rec or {}).get('who') or '녹음'} · {str((rec or {}).get('started_at') or '')[:10]}"
+    added = 0
+    for event in events:
+        data: dict[str, Any] = {"entity_id": entity_id, "summary": event["title"], "description": note}
+        start, end = event["start"], event.get("end")
+        try:
+            if len(start) <= 10:
+                last = date.fromisoformat(end[:10]) if end else date.fromisoformat(start)
+                data["start_date"] = start
+                data["end_date"] = (max(last, date.fromisoformat(start)) + timedelta(days=1)).isoformat()
+            else:
+                begin = datetime.fromisoformat(start)
+                finish = datetime.fromisoformat(end) if end and len(end) > 10 else begin + timedelta(hours=1)
+                if finish <= begin:
+                    finish = begin + timedelta(hours=1)
+                data["start_date_time"] = begin.isoformat(sep=" ", timespec="seconds")
+                data["end_date_time"] = finish.isoformat(sep=" ", timespec="seconds")
+            await hass.services.async_call("calendar", "create_event", data, blocking=True)
+            added += 1
+        except Exception as err:  # a broken calendar must not lose the refine result
+            _LOGGER.warning("Could not add an event to %s: %s", entity_id, type(err).__name__)
+            break
+    return added
+
+
+async def _announce(hass: HomeAssistant, db: Any, rec_id: int) -> bool:
+    """Tell the owner about a recent recording that matters, when they asked for that."""
+    conf = _conf(hass)
+    target = (conf.get(CONF_NOTIFY) or "").strip()
+    if not target.startswith("notify."):
+        return False
+    least = int(conf.get(CONF_NOTIFY_MIN) or DEFAULT_NOTIFY_MIN)
+    rec = await hass.async_add_executor_job(db.claim_notice, rec_id, least)
+    if rec is None:
+        return False
+    lines = [rec["title"], *[f"· {item}" for item in rec["todos"][:5]]]
+    payload = {"title": f"중요 통화 ({rec['importance']}점) · {rec.get('who') or '녹음'}", "message": "\n".join(lines)}
+    try:
+        name = target.split(".", 1)[1]
+        if hass.services.has_service("notify", name):
+            await hass.services.async_call("notify", name, payload, blocking=True)
+        else:
+            await hass.services.async_call(
+                "notify", "send_message", {"entity_id": target, **payload}, blocking=True
+            )
+    except Exception as err:
+        _LOGGER.warning("Could not send the notification: %s", type(err).__name__)
+        return False
+    return True
 
 
 async def _add_todos(hass: HomeAssistant, todos: list[str]) -> int:
@@ -440,6 +545,8 @@ async def ws_categories(hass: HomeAssistant, connection: websocket_api.ActiveCon
         vol.Required("type"): f"{DOMAIN}/retranscribe",
         # False only counts the recordings another engine transcribed
         vol.Optional("confirm", default=False): bool,
+        # Also the ones this engine wrote before it could tell the voices apart
+        vol.Optional("speakers", default=False): bool,
     }
 )
 @websocket_api.async_response
@@ -451,11 +558,135 @@ async def ws_retranscribe(hass: HomeAssistant, connection: websocket_api.ActiveC
     if msg["confirm"]:
         # The transcripts are about to be replaced: keep a copy that is never cleaned up.
         await hass.async_add_executor_job(db.keep_backup)
-    count = await hass.async_add_executor_job(db.mark_redo, engine.stt_entity_id, msg["confirm"])
+    count = await hass.async_add_executor_job(
+        db.mark_redo, engine.stt_entity_id, msg["confirm"], msg["speakers"]
+    )
     if msg["confirm"]:
         engine.wake()
         async_dispatcher_send(hass, SIGNAL_UPDATED)
     connection.send_result(msg["id"], {"count": count, "queued": msg["confirm"]})
+
+
+# ---- people, rules, meaning search --------------------------------------------
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/person", vol.Required("who"): _WHO})
+@websocket_api.async_response
+async def ws_person(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Everything about one person on one page."""
+    if (db := _db(hass, connection, msg["id"])) is None:
+        return
+    person = await hass.async_add_executor_job(db.person, msg["who"])
+    if person is None:
+        connection.send_error(msg["id"], "not_found", "Nobody by that name")
+        return
+    connection.send_result(msg["id"], person)
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/set_rule",
+        vol.Required("who"): _WHO,
+        # '' removes the rule (and stops an automatic one from coming back)
+        vol.Required("rule"): vol.In(["archive", "important", ""]),
+    }
+)
+@websocket_api.async_response
+async def ws_set_rule(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    if (db := _db(hass, connection, msg["id"])) is None:
+        return
+    changed = await hass.async_add_executor_job(db.set_rule, msg["who"], msg["rule"] or None)
+    async_dispatcher_send(hass, SIGNAL_UPDATED)
+    connection.send_result(msg["id"], {"changed": changed})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/rules"})
+@websocket_api.async_response
+async def ws_rules(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    if (db := _db(hass, connection, msg["id"])) is None:
+        return
+    connection.send_result(msg["id"], {"rules": await hass.async_add_executor_job(db.rules)})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/people_queue",
+        vol.Optional("limit", default=5): vol.All(int, vol.Range(min=1, max=50)),
+    }
+)
+@websocket_api.async_response
+async def ws_people_queue(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """People whose page the refine step should write or bring up to date."""
+    if (db := _db(hass, connection, msg["id"])) is None:
+        return
+    connection.send_result(
+        msg["id"], {"people": await hass.async_add_executor_job(db.people_queue, msg["limit"])}
+    )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/set_person_digest",
+        vol.Required("who"): _WHO,
+        vol.Required("digest"): vol.All(str, vol.Length(max=MAX_DIGEST * 2)),
+    }
+)
+@websocket_api.async_response
+async def ws_set_person_digest(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    if (db := _db(hass, connection, msg["id"])) is None:
+        return
+    if not await hass.async_add_executor_job(db.set_person_digest, msg["who"], msg["digest"]):
+        connection.send_error(msg["id"], "not_found", "Nobody by that name")
+        return
+    connection.send_result(msg["id"], {})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/semantic_search",
+        vol.Required("query"): vol.All(str, vol.Length(min=1, max=300)),
+        vol.Optional("kind"): _KIND,
+        vol.Optional("date_from"): _date,
+        vol.Optional("date_to"): _date,
+        vol.Optional("who"): _WHO,
+        vol.Optional("starred", default=False): bool,
+        vol.Optional("archived", default=False): bool,
+        vol.Optional("min_importance"): _IMPORTANCE,
+        vol.Optional("category"): vol.In(CATEGORIES),
+    }
+)
+@websocket_api.async_response
+async def ws_semantic_search(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Recordings closest in meaning to the query. Needs the embedding server."""
+    if _db(hass, connection, msg["id"]) is None:
+        return
+    engine = hass.config_entries.async_loaded_entries(DOMAIN)[0].runtime_data.engine
+    if engine.vectors is None:
+        connection.send_error(msg["id"], "not_configured", "Meaning search is not set up")
+        return
+    try:
+        rows = await engine.semantic_search(
+            msg["query"],
+            kind=msg.get("kind"),
+            date_from=msg.get("date_from"),
+            date_to=msg.get("date_to"),
+            who=msg.get("who"),
+            starred=msg["starred"],
+            archived=msg["archived"],
+            min_importance=msg.get("min_importance"),
+            category=msg.get("category"),
+        )
+    except Exception as err:  # the embedding server is on another machine
+        _LOGGER.debug("Meaning search failed: %s", type(err).__name__)
+        connection.send_error(msg["id"], "server_down", "The embedding server does not answer")
+        return
+    connection.send_result(msg["id"], {"recordings": rows})
 
 
 # ---- word list: words the STT engine keeps getting wrong ---------------------
