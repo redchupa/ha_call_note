@@ -15,6 +15,7 @@ from .const import (
     CONF_ACTIVE_END,
     CONF_ACTIVE_START,
     CONF_DB_DIR,
+    CONF_FALLBACK_STT,
     CONF_FOLDERS,
     CONF_LANGUAGE,
     CONF_SCAN_INTERVAL,
@@ -27,6 +28,7 @@ from .const import (
     DOMAIN,
 )
 from .engine import parse_folders
+from .scanner import unsafe_folder
 
 _HOUR = selector.NumberSelector(
     selector.NumberSelectorConfig(min=0, max=23, step=1, mode=selector.NumberSelectorMode.BOX)
@@ -63,6 +65,11 @@ def _schema(hass: HomeAssistant, current: dict[str, Any]) -> vol.Schema:
             vol.Required(
                 CONF_DB_DIR, default=current.get(CONF_DB_DIR, hass.config.path(DOMAIN))
             ): str,
+            # Optional: used for recent recordings while the engine above is switched off.
+            vol.Optional(
+                CONF_FALLBACK_STT,
+                description={"suggested_value": current.get(CONF_FALLBACK_STT)},
+            ): selector.EntitySelector(selector.EntitySelectorConfig(domain="stt")),
             # Optional: things to do found by the refine step are added to this list.
             vol.Optional(
                 CONF_TODO_ENTITY,
@@ -76,11 +83,17 @@ def _missing_folders(raw: str) -> list[str]:
     return [f for f in parse_folders(raw) if not os.path.isdir(f)]
 
 
+def _unsafe_folders(raw: str, config_dir: str) -> list[str]:
+    return [f for f in parse_folders(raw) if unsafe_folder(f, config_dir)]
+
+
 async def _validate(hass: HomeAssistant, user_input: dict[str, Any]) -> dict[str, str]:
     if not parse_folders(user_input[CONF_FOLDERS]):
         return {CONF_FOLDERS: "no_folders"}
     if await hass.async_add_executor_job(_missing_folders, user_input[CONF_FOLDERS]):
         return {CONF_FOLDERS: "folder_not_found"}
+    if await hass.async_add_executor_job(_unsafe_folders, user_input[CONF_FOLDERS], hass.config.config_dir):
+        return {CONF_FOLDERS: "folder_not_allowed"}
     return {}
 
 

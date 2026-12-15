@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import logging
 from typing import Any
@@ -30,6 +30,7 @@ from .const import (
     AUDIO_EXTENSIONS,
     CONF_ACTIVE_END,
     CONF_ACTIVE_START,
+    CONF_FALLBACK_STT,
     CONF_FOLDERS,
     CONF_LANGUAGE,
     CONF_SCAN_INTERVAL,
@@ -41,9 +42,9 @@ from .const import (
     EVENT_TRANSCRIBED,
     SIGNAL_UPDATED,
 )
-from .db import NoteDB
+from .db import MISSING_ERROR, NoteDB
 from .filename_parser import parse_filename
-from .scanner import delete_file, scan_folders, sizes
+from .scanner import delete_file, scan_folders, sizes, storage_problem, unsafe_folder
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -52,6 +53,11 @@ STT_RETRIES = 3
 STT_DOWN_PAUSE = 300  # seconds to wait when the STT engine keeps failing
 RETRY_FAIL_PAUSE = 120  # seconds to wait after a failed piece failed again
 CHUNK_BYTES = 8192
+STT_TIMEOUT = 180  # seconds for one piece; an engine that was cut off never answers
+PROBE_TIMEOUT = 30
+FALLBACK_AFTER = 900  # seconds the chosen engine must be off before the stand-in is used
+FALLBACK_DAYS = 7  # the stand-in only does recordings this recent; older ones wait
+AUDIO_FAILS_IN_ROW = 5  # so many unreadable files in a row: something else is wrong
 
 
 def parse_folders(raw: str) -> list[str]:
@@ -77,15 +83,23 @@ class CallNoteEngine:
         self.db = db
         conf = {**entry.data, **entry.options}
         self.stt_entity_id: str = conf[CONF_STT_ENTITY]
-        self.folders = parse_folders(conf[CONF_FOLDERS])
+        self.fallback_entity_id: str | None = conf.get(CONF_FALLBACK_STT) or None
+        if self.fallback_entity_id == self.stt_entity_id:
+            self.fallback_entity_id = None
+        # A folder that must never be watched is dropped even if an old setting has it.
+        self.folders = [
+            f for f in parse_folders(conf[CONF_FOLDERS]) if not unsafe_folder(f, hass.config.config_dir)
+        ]
         self.language: str = conf.get(CONF_LANGUAGE, DEFAULT_LANGUAGE)
         self.scan_interval = int(conf.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)) * 60
         self.active_start = int(conf.get(CONF_ACTIVE_START, DEFAULT_ACTIVE_START))
         self.active_end = int(conf.get(CONF_ACTIVE_END, DEFAULT_ACTIVE_END))
         self._wake = asyncio.Event()
         self._scan_lock = asyncio.Lock()
-        self._stt_warned = False
-        self._stt_down = False  # the engine did not answer the last time it was asked
+        self._down_since: datetime | None = None  # the chosen engine stopped answering then
+        self._down_warned = False
+        self._storage_down = False  # the recording folder could not be read
+        self._audio_failures = 0
 
     # ---- lifecycle ----------------------------------------------------
 
@@ -121,6 +135,8 @@ class CallNoteEngine:
                 # Once a day: a copy of the database (titles, corrections, memos).
                 if await self.hass.async_add_executor_job(self.db.backup):
                     _LOGGER.info("Wrote today's backup of the notes database")
+                if await self.hass.async_add_executor_job(self.db.keep_backup_if_redo):
+                    _LOGGER.info("Kept a copy of the notes database from before the re-transcription")
             except Exception:
                 _LOGGER.exception("Backup of the notes database failed")
             await asyncio.sleep(self.scan_interval)
@@ -132,6 +148,12 @@ class CallNoteEngine:
                 scan_folders, self.folders, AUDIO_EXTENSIONS
             )
             known = await self.hass.async_add_executor_job(self.db.known_paths)
+            if found:
+                self._storage_down = False
+                back = await self.hass.async_add_executor_job(self.db.requeue_found, list(found))
+                if back:
+                    _LOGGER.info("%d recording(s) whose file was missing are back in the queue", back)
+                    self.wake()
             # A sync app may upload a file again that the owner deleted here.
             gone = await self.hass.async_add_executor_job(self.db.deleted_paths)
             for path in gone.intersection(found):
@@ -169,6 +191,110 @@ class CallNoteEngine:
     def _allowed_now(self) -> bool:
         return in_active_window(dt_util.now().hour, self.active_start, self.active_end)
 
+    # ---- is the engine there? ----------------------------------------------
+
+    def status(self) -> dict[str, Any]:
+        """For the panel: 'ok', 'down' (waiting for the engine), 'fallback' (the
+        stand-in engine does recent recordings) or 'storage' (folder unreadable)."""
+        if self._storage_down:
+            state = "storage"
+        elif self._down_since is None:
+            state = "ok"
+        else:
+            state = "fallback" if self._fallback_ready() else "down"
+        since = self._down_since.isoformat(timespec="seconds") if self._down_since else None
+        return {"state": state, "since": since}
+
+    def _down_seconds(self) -> float:
+        if self._down_since is None:
+            return 0.0
+        return (dt_util.utcnow() - self._down_since).total_seconds()
+
+    def _mark_down(self) -> None:
+        if self._down_since is None:
+            self._down_since = dt_util.utcnow()
+            self._notify()
+
+    def _fallback_ready(self) -> bool:
+        return self.fallback_entity_id is not None and self._down_seconds() >= FALLBACK_AFTER
+
+    async def _pause_down(self) -> None:
+        """Wait before asking the engine again. Short at first: right after a
+        restart the entity is simply not loaded yet."""
+        long_down = self._down_seconds() >= 120
+        if long_down and not self._down_warned:
+            self._down_warned = True
+            _LOGGER.warning(
+                "The STT engine %s does not answer; recordings wait until it is back",
+                self.stt_entity_id,
+            )
+        await asyncio.sleep(STT_DOWN_PAUSE if long_down else 30)
+
+    async def _primary(self) -> Any | None:
+        """The chosen engine's entity when it answers, else None."""
+        entity = async_get_speech_to_text_entity(self.hass, self.stt_entity_id)
+        if entity is None:
+            self._mark_down()
+            return None
+        if self._down_since is None:
+            return entity
+        if not await self._engine_alive(entity, self._metadata()):
+            return None
+        if self._down_warned:
+            _LOGGER.warning("The STT engine %s answers again", self.stt_entity_id)
+        self._down_since = None
+        self._down_warned = False
+        self._notify()
+        return entity
+
+    async def _engine_for(self, job: dict[str, Any]) -> tuple[str, Any] | None:
+        """Which engine transcribes this recording now: the chosen one, or, when
+        that has been off for a while and the recording is recent, the stand-in."""
+        entity = await self._primary()
+        if entity is not None:
+            return self.stt_entity_id, entity
+        if not self._fallback_ready():
+            return None
+        try:
+            recent = datetime.fromisoformat(str(job["started_at"])) >= datetime.now() - timedelta(
+                days=FALLBACK_DAYS
+            )
+        except ValueError:
+            recent = False
+        if not recent:
+            return None
+        stand_in = async_get_speech_to_text_entity(self.hass, self.fallback_entity_id)
+        if stand_in is None or not stand_in.check_metadata(self._metadata()):
+            return None
+        return self.fallback_entity_id, stand_in
+
+    async def _audio_failed(self, rec_id: int, path: str, err: Exception) -> None:
+        """A recording's file could not be read. When the whole folder is gone
+        (network share not mounted) nothing is marked: everything waits."""
+        reason = await self.hass.async_add_executor_job(storage_problem, path, self.folders)
+        if reason == "storage":
+            if not self._storage_down:
+                self._storage_down = True
+                _LOGGER.warning("A recording folder cannot be read; recordings wait until it is back")
+                self._notify()
+            await asyncio.sleep(STT_DOWN_PAUSE)
+            return
+        await self.hass.async_add_executor_job(
+            self.db.fail, rec_id, MISSING_ERROR if reason == "missing" else str(err)
+        )
+        self._notify()
+        if reason is None:
+            self._audio_failures += 1
+            if self._audio_failures >= AUDIO_FAILS_IN_ROW:
+                self._audio_failures = 0
+                _LOGGER.warning(
+                    "%d recordings in a row could not be decoded; pausing before the next",
+                    AUDIO_FAILS_IN_ROW,
+                )
+                await asyncio.sleep(STT_DOWN_PAUSE * 2)
+
+    # ---- the worker ----------------------------------------------------------
+
     async def _worker_loop(self) -> None:
         while True:
             try:
@@ -178,7 +304,11 @@ class CallNoteEngine:
                 job = await self.hass.async_add_executor_job(self.db.next_job)
                 redo = await self.hass.async_add_executor_job(self.db.next_redo)
                 # Newest first, whether it was never transcribed or is being redone.
-                if redo is not None and (job is None or redo["started_at"] > job["started_at"]):
+                # Redoing needs the chosen engine: while it is off, new recordings go first.
+                if redo is not None and (
+                    job is None
+                    or (self._down_since is None and redo["started_at"] > job["started_at"])
+                ):
                     await self._redo(redo)
                     continue
                 if job is None:
@@ -212,23 +342,23 @@ class CallNoteEngine:
 
     async def _process(self, job: dict[str, Any]) -> None:
         rec_id: int = job["id"]
-        entity = async_get_speech_to_text_entity(self.hass, self.stt_entity_id)
-        if entity is None:
-            if not self._stt_warned:
-                _LOGGER.warning("STT entity %s is not available yet", self.stt_entity_id)
-                self._stt_warned = True
-            await asyncio.sleep(60)
+        picked = await self._engine_for(job)
+        if picked is None:
+            await self._pause_down()
             return
-        self._stt_warned = False
+        engine_id, entity = picked
         metadata = self._metadata()
         if not entity.check_metadata(metadata):
             await self.hass.async_add_executor_job(
                 self.db.fail,
                 rec_id,
-                f"{self.stt_entity_id} does not accept {self.language} 16 kHz PCM",
+                f"{engine_id} does not accept {self.language} 16 kHz PCM",
             )
             self._notify()
             return
+        stand_in = engine_id != self.stt_entity_id
+        if stand_in:
+            await self.hass.async_add_executor_job(self.db.set_engine, rec_id, engine_id)
 
         ffmpeg = get_ffmpeg_manager(self.hass).binary
         if job["plan"]:
@@ -237,8 +367,7 @@ class CallNoteEngine:
             try:
                 duration, silences = await audio.analyze(ffmpeg, job["path"])
             except (audio.AudioError, OSError) as err:
-                await self.hass.async_add_executor_job(self.db.fail, rec_id, str(err))
-                self._notify()
+                await self._audio_failed(rec_id, job["path"], err)
                 return
             plan = audio.plan_segments(duration, silences)
             await self.hass.async_add_executor_job(self.db.set_plan, rec_id, duration, plan)
@@ -259,14 +388,18 @@ class CallNoteEngine:
             try:
                 pcm = await audio.decode_segment(ffmpeg, job["path"], seg_start, seg_end)
             except (audio.AudioError, OSError) as err:
-                await self.hass.async_add_executor_job(self.db.fail, rec_id, str(err))
-                self._notify()
+                await self._audio_failed(rec_id, job["path"], err)
                 return
+            self._audio_failures = 0
+            self._storage_down = False
             text = await self._transcribe(entity, metadata, pcm)
             if text is None and not await self._engine_alive(entity, metadata):
-                await self._wait_for_engine()
-                return  # nothing stored: resumes at this segment
-            self._stt_down = False
+                # The engine went away: nothing is stored, the piece is done again later.
+                if stand_in:
+                    await asyncio.sleep(STT_DOWN_PAUSE)
+                else:
+                    self._mark_down()
+                return
             if text is None:
                 failures_in_row += 1
                 if failures_in_row >= 5:
@@ -284,7 +417,9 @@ class CallNoteEngine:
             )
             self._notify()
 
-        await self.hass.async_add_executor_job(self.db.finish, rec_id, self.stt_entity_id)
+        await self.hass.async_add_executor_job(
+            self.db.finish, rec_id, engine_id, self.stt_entity_id
+        )
         self._notify()
         # Event carries no names or transcript text: events are stored in the recorder.
         self.hass.bus.async_fire(
@@ -298,16 +433,19 @@ class CallNoteEngine:
         )
 
     async def _redo(self, job: dict[str, Any]) -> None:
-        """Transcribe a finished recording again with the current engine.
+        """Transcribe a finished recording again with the chosen engine.
 
         The old transcript stays in place and is replaced piece by piece, so the
         recording can be read and searched the whole time. A piece the engine
-        fails on keeps its old text.
+        fails on, or answers with nothing where there were words, keeps its old text.
         """
         rec_id: int = job["id"]
-        entity = async_get_speech_to_text_entity(self.hass, self.stt_entity_id)
+        entity = await self._primary()
+        if entity is None:
+            await self._pause_down()
+            return
         metadata = self._metadata()
-        if entity is None or not entity.check_metadata(metadata):
+        if not entity.check_metadata(metadata):
             await asyncio.sleep(60)
             return
         ffmpeg = get_ffmpeg_manager(self.hass).binary
@@ -324,18 +462,25 @@ class CallNoteEngine:
             try:
                 pcm = await audio.decode_segment(ffmpeg, job["path"], seg_start, seg_end)
             except (audio.AudioError, OSError) as err:
+                reason = await self.hass.async_add_executor_job(
+                    storage_problem, job["path"], self.folders
+                )
+                if reason == "storage":
+                    self._storage_down = True
+                    await asyncio.sleep(STT_DOWN_PAUSE)
+                    return
                 # The file is gone or unreadable: keep the transcript there is.
-                _LOGGER.warning("Could not read recording %d again: %s", rec_id, err)
+                _LOGGER.warning("Could not read recording %d again: %s", rec_id, type(err).__name__)
                 await self.hass.async_add_executor_job(self.db.set_redo, rec_id, None)
                 return
+            self._storage_down = False
             text = await self._transcribe(entity, metadata, pcm)
             if text is None and not await self._engine_alive(entity, metadata):
-                await self._wait_for_engine()
+                self._mark_down()
                 return
-            self._stt_down = False
             if text is not None:
                 await self.hass.async_add_executor_job(
-                    self.db.save_segment, rec_id, idx, seg_start, seg_end, text, None
+                    self.db.redo_segment, rec_id, idx, seg_start, seg_end, text
                 )
             await self.hass.async_add_executor_job(self.db.set_redo, rec_id, idx + 1)
         await self.hass.async_add_executor_job(self.db.finish_redo, rec_id, self.stt_entity_id)
@@ -343,9 +488,9 @@ class CallNoteEngine:
 
     async def _retry_piece(self, piece: dict[str, Any]) -> None:
         """Transcribe one piece of a finished recording again."""
-        entity = async_get_speech_to_text_entity(self.hass, self.stt_entity_id)
+        entity = await self._primary()
         if entity is None:
-            await asyncio.sleep(60)
+            await self._pause_down()
             return
         metadata = self._metadata()
         ffmpeg = get_ffmpeg_manager(self.hass).binary
@@ -355,10 +500,17 @@ class CallNoteEngine:
                 ffmpeg, piece["path"], piece["start_s"], piece["end_s"]
             )
         except (audio.AudioError, OSError):
+            reason = await self.hass.async_add_executor_job(
+                storage_problem, piece["path"], self.folders
+            )
+            if reason == "storage":
+                self._storage_down = True
+                await asyncio.sleep(STT_DOWN_PAUSE)
+                return
             pcm = None
         text = await self._transcribe(entity, metadata, pcm) if pcm is not None else None
         if pcm is not None and text is None and not await self._engine_alive(entity, metadata):
-            await self._wait_for_engine()
+            self._mark_down()
             return  # the engine is off, the piece is not to blame
         await self.hass.async_add_executor_job(
             self.db.save_segment, rec_id, idx, piece["start_s"], piece["end_s"], text, None
@@ -379,22 +531,18 @@ class CallNoteEngine:
             yield bytes(audio.BYTES_PER_SECOND)
 
         try:
-            result = await entity.internal_async_process_audio_stream(metadata, silence())
+            async with asyncio.timeout(PROBE_TIMEOUT):
+                result = await entity.internal_async_process_audio_stream(metadata, silence())
         except Exception:
             return False
         return result.result == SpeechResultState.SUCCESS
 
-    async def _wait_for_engine(self) -> None:
-        if not self._stt_down:
-            self._stt_down = True
-            _LOGGER.warning(
-                "The STT engine %s does not answer; recordings wait until it is back",
-                self.stt_entity_id,
-            )
-        await asyncio.sleep(STT_DOWN_PAUSE)
-
     async def _transcribe(self, entity: Any, metadata: SpeechMetadata, pcm: bytes) -> str | None:
-        """Send one segment to the STT entity. None when every retry failed."""
+        """Send one segment to the STT entity. None when every retry failed.
+
+        Each try has a time limit: a machine that lost power does not close the
+        connection, and without a limit the worker would wait on it for ever.
+        """
 
         async def stream() -> AsyncIterator[bytes]:
             for pos in range(0, len(pcm), CHUNK_BYTES):
@@ -402,9 +550,10 @@ class CallNoteEngine:
 
         for attempt in range(STT_RETRIES):
             try:
-                result = await entity.internal_async_process_audio_stream(metadata, stream())
+                async with asyncio.timeout(STT_TIMEOUT):
+                    result = await entity.internal_async_process_audio_stream(metadata, stream())
             except Exception as err:  # STT engines raise many different errors
-                _LOGGER.debug("STT attempt %d failed: %s", attempt + 1, err)
+                _LOGGER.debug("STT attempt %d failed: %s", attempt + 1, type(err).__name__)
             else:
                 if result.result == SpeechResultState.SUCCESS:
                     return result.text or ""

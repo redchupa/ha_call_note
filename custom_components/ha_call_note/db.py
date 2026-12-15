@@ -12,6 +12,7 @@ import difflib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import threading
 from typing import Any
@@ -118,6 +119,55 @@ MIN_GLOSSARY_WORD = 2  # a one-letter entry would rewrite half of every transcri
 MAX_SEGMENT_TRIES = 3
 
 _SPACES = re.compile(r"\s+")
+# What the STT engine sends is not trusted: one piece is half a minute of speech.
+MAX_SEGMENT_CHARS = 2000
+# Whisper sometimes loops on one phrase; five or more in a row is never speech.
+_REPEAT = re.compile(r"(.{2,40}?)(?:\s*\1){4,}", re.S)
+MISSING_ERROR = "File is missing"
+KEEP_BEFORE_REDO = "notes-keep-before-redo.db"
+
+
+def tidy_engine_text(text: str) -> str:
+    """Cut an engine's answer to a sane size and collapse a phrase it repeated."""
+    text = text.replace("\x00", "")[: MAX_SEGMENT_CHARS * 5]
+    return _REPEAT.sub(r"\1", text)[:MAX_SEGMENT_CHARS].strip()
+
+
+def _healthy(path: str) -> bool:
+    """Can SQLite read this file from end to end?"""
+    try:
+        conn = sqlite3.connect(path)
+        try:
+            return conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def restore_if_broken(path: str, backup_dir: str) -> str | None:
+    """Before opening: a database damaged by a power cut is set aside and the
+    newest good backup takes its place.
+
+    Returns None when nothing had to be done, the backup's file name when one
+    was restored, or '' when the file was damaged and no good backup existed
+    (a new, empty database is then created).
+    """
+    if not os.path.exists(path) or _healthy(path):
+        return None
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    for suffix in ("", "-wal", "-shm"):
+        if os.path.exists(path + suffix):
+            os.replace(path + suffix, f"{path}.broken-{stamp}{suffix}")
+    names = []
+    if os.path.isdir(backup_dir):
+        names = sorted((f for f in os.listdir(backup_dir) if _BACKUP_NAME.fullmatch(f)), reverse=True)
+    for name in names:
+        candidate = os.path.join(backup_dir, name)
+        if _healthy(candidate):
+            shutil.copy2(candidate, path)
+            return name
+    return ""
 
 
 def squash(text: str) -> str:
@@ -149,6 +199,8 @@ class NoteDB:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self._lock = threading.Lock()
         self.backup_dir = os.path.join(os.path.dirname(path), "backups")
+        # None: opened as it was. A name: restored from that backup. '': lost.
+        self.restored_from = restore_if_broken(path, self.backup_dir)
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
@@ -343,7 +395,7 @@ class NoteDB:
         replaces the text, clears the count and drops a correction made for old text.
         """
         failed = text is None
-        text = "" if text is None else text.strip()
+        text = "" if text is None else tidy_engine_text(text)
         with self._lock:
             fixed = self._gloss(text) if text else None
             self._conn.execute(
@@ -387,15 +439,33 @@ class NoteDB:
             ).fetchone()
         return dict(row) if row else None
 
-    def finish(self, rec_id: int, engine: str | None = None) -> None:
+    def set_engine(self, rec_id: int, engine: str) -> None:
+        """Remember that a stand-in engine wrote part of an unfinished recording."""
+        with self._lock:
+            self._conn.execute("UPDATE recordings SET engine = ? WHERE id = ?", (engine, rec_id))
+            self._conn.commit()
+
+    def finish(self, rec_id: int, engine: str | None = None, primary: str | None = None) -> None:
         """Mark as transcribed. A recording in which nothing was said is put away
-        at once: it needs no title, and nobody wants to see it again."""
+        at once: it needs no title, and nobody wants to see it again.
+
+        primary is the engine the owner chose. When another one (the stand-in used
+        while the chosen engine was off) wrote any piece, the recording is queued
+        to be transcribed again once the chosen engine is back.
+        """
         now = datetime.now().isoformat(timespec="seconds")
         with self._lock:
+            row = self._conn.execute("SELECT engine FROM recordings WHERE id = ?", (rec_id,)).fetchone()
+            earlier = row["engine"] if row else None
+            stand_in = primary is not None and (
+                engine != primary or (earlier is not None and earlier != primary)
+            )
+            if stand_in and earlier is not None and earlier != primary:
+                engine = earlier
             self._conn.execute(
                 "UPDATE recordings SET status = ?, progress = 100, done_at = ?, engine = ?,"
-                " redo = NULL WHERE id = ?",
-                (STATUS_DONE, now, engine, rec_id),
+                " redo = ? WHERE id = ?",
+                (STATUS_DONE, now, engine, 0 if stand_in else None, rec_id),
             )
             self._put_away_if_empty(rec_id, now)
             self._conn.commit()
@@ -466,6 +536,41 @@ class NoteDB:
             self._conn.commit()
             return cur.rowcount
 
+    def redo_segment(self, rec_id: int, idx: int, start: float, end: float, text: str) -> bool:
+        """Replace one piece with what the new engine heard. An empty answer never
+        wipes out words the old engine did hear: that piece keeps its old text."""
+        if not squash(text):
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT text_nospace FROM segments WHERE recording_id = ? AND idx = ?",
+                    (rec_id, idx),
+                ).fetchone()
+            if row is not None and len(row["text_nospace"] or "") >= EMPTY_CHARS:
+                return False
+        self.save_segment(rec_id, idx, start, end, text, None)
+        return True
+
+    def requeue_found(self, paths: list[str]) -> int:
+        """Recordings that failed because their file was missing and whose file is
+        there again (the storage was off for a while) are queued again."""
+        found = set(paths)
+        with self._lock:
+            ids = [
+                row["id"]
+                for row in self._conn.execute(
+                    "SELECT id, path FROM recordings WHERE status = ? AND error = ?",
+                    (STATUS_ERROR, MISSING_ERROR),
+                )
+                if row["path"] in found
+            ]
+            for rec_id in ids:
+                self._conn.execute(
+                    "UPDATE recordings SET status = ?, error = NULL WHERE id = ?",
+                    (STATUS_PENDING, rec_id),
+                )
+            self._conn.commit()
+        return len(ids)
+
     def next_redo(self) -> dict[str, Any] | None:
         """The newest recording waiting to be transcribed again."""
         with self._lock:
@@ -510,7 +615,8 @@ class NoteDB:
             cur = self._conn.execute(
                 "UPDATE recordings SET status = ?, progress = 0, plan = NULL,"
                 " error = NULL, done_at = NULL, title = NULL, refined_at = NULL,"
-                " refine_passes = NULL, summary = NULL, todos = NULL WHERE id = ?",
+                " refine_passes = NULL, summary = NULL, todos = NULL, engine = NULL, redo = NULL"
+                " WHERE id = ?",
                 (STATUS_PENDING, rec_id),
             )
             self._conn.commit()
@@ -778,12 +884,12 @@ class NoteDB:
                 " (SELECT COUNT(*) FROM segments s WHERE s.recording_id = r.id) AS segments,"
                 " (SELECT COALESCE(SUM(LENGTH(s.text)), 0) FROM segments s"
                 "   WHERE s.recording_id = r.id) AS chars"
-                " FROM recordings r WHERE r.status = ? AND r.refined_at IS NULL"
+                " FROM recordings r WHERE r.status = ? AND r.refined_at IS NULL AND r.redo IS NULL"
                 " ORDER BY r.started_at DESC, r.id DESC LIMIT ?",
                 (STATUS_DONE, limit),
             ).fetchall()
             left = self._conn.execute(
-                "SELECT COUNT(*) FROM recordings WHERE status = ? AND refined_at IS NULL",
+                "SELECT COUNT(*) FROM recordings WHERE status = ? AND refined_at IS NULL AND redo IS NULL",
                 (STATUS_DONE,),
             ).fetchone()[0]
         return {"recordings": [dict(r) for r in rows], "remaining": int(left)}
@@ -1092,11 +1198,50 @@ class NoteDB:
                 self._conn.backup(dest)
         finally:
             dest.close()
+        if not _healthy(tmp):
+            os.remove(tmp)
+            raise OSError("the backup copy did not pass its check")
         os.replace(tmp, path)
         names = sorted(f for f in os.listdir(self.backup_dir) if _BACKUP_NAME.fullmatch(f))
         for name in names[:-BACKUPS_KEPT]:
             os.remove(os.path.join(self.backup_dir, name))
         return path
+
+    def keep_backup(self, name: str = KEEP_BEFORE_REDO, fresh: bool = True) -> bool:
+        """A copy the daily clean-up never removes. Made before transcripts are
+        replaced on a large scale. fresh=False copies the oldest daily backup
+        instead (for a replacement that is already under way). False when the
+        kept copy exists already or there is nothing to copy."""
+        os.makedirs(self.backup_dir, exist_ok=True)
+        path = os.path.join(self.backup_dir, name)
+        if os.path.exists(path):
+            return False
+        tmp = path + ".tmp"
+        if fresh:
+            dest = sqlite3.connect(tmp)
+            try:
+                with self._lock:
+                    self._conn.backup(dest)
+            finally:
+                dest.close()
+        else:
+            names = sorted(f for f in os.listdir(self.backup_dir) if _BACKUP_NAME.fullmatch(f))
+            if not names:
+                return False
+            shutil.copy2(os.path.join(self.backup_dir, names[0]), tmp)
+        if not _healthy(tmp):
+            os.remove(tmp)
+            return False
+        os.replace(tmp, path)
+        return True
+
+    def keep_backup_if_redo(self) -> bool:
+        """Transcripts are being replaced and no kept copy exists yet."""
+        with self._lock:
+            busy = self._conn.execute(
+                "SELECT 1 FROM recordings WHERE redo IS NOT NULL LIMIT 1"
+            ).fetchone()
+        return bool(busy) and self.keep_backup(fresh=False)
 
     def clear_refined(self, rec_id: int) -> bool:
         """Drop title and corrections so the recording is refined again. The owner's edits stay."""

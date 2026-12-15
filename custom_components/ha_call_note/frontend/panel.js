@@ -671,6 +671,8 @@ class HaCallNotePanel extends HTMLElement {
       if (s.archived) parts.push(`정리함 ${s.archived.toLocaleString()}`);
       if (s.redo) parts.push(`다시 받아쓰기 대기 ${s.redo.toLocaleString()}`);
       if (s.last_backup) parts.push(`백업 ${s.last_backup.slice(5).replace("-", "/")}`);
+      const eng = { down: "⚠ 음성 인식 엔진이 꺼져 있어 기다리는 중", fallback: "⚠ 주 엔진이 꺼져 있어 최근 녹음만 예비 엔진으로 처리 중", storage: "⚠ 녹음 폴더를 읽을 수 없어 기다리는 중" }[s.engine?.state];
+      if (eng) parts.push(eng);
       this._$("stats").textContent = parts.join(" · ");
     } catch (_err) {
       /* stats are decoration; the list shows the real error */

@@ -71,7 +71,9 @@ def _db(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg_id:
 async def ws_stats(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     if (db := _db(hass, connection, msg["id"])) is None:
         return
-    connection.send_result(msg["id"], await hass.async_add_executor_job(db.stats))
+    stats = await hass.async_add_executor_job(db.stats)
+    stats["engine"] = hass.config_entries.async_loaded_entries(DOMAIN)[0].runtime_data.engine.status()
+    connection.send_result(msg["id"], stats)
 
 
 @websocket_api.require_admin
@@ -446,6 +448,9 @@ async def ws_retranscribe(hass: HomeAssistant, connection: websocket_api.ActiveC
     if (db := _db(hass, connection, msg["id"])) is None:
         return
     engine = hass.config_entries.async_loaded_entries(DOMAIN)[0].runtime_data.engine
+    if msg["confirm"]:
+        # The transcripts are about to be replaced: keep a copy that is never cleaned up.
+        await hass.async_add_executor_job(db.keep_backup)
     count = await hass.async_add_executor_job(db.mark_redo, engine.stt_entity_id, msg["confirm"])
     if msg["confirm"]:
         engine.wake()

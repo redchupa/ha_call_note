@@ -61,6 +61,19 @@
 
 Importance (1-100, the sum of six scored parts) and one of 20 categories come from the refine step, and both can be used as filters; recordings scoring 15 or lower and silent recordings are put away (out of the list and the search, files untouched). Audio files are deleted only when you press the delete button.
 
+## 꺼짐·재시작에 대비한 안전장치
+
+- **음성 인식 엔진이 꺼졌을 때**: 받아쓰던 조각을 실패로 남기지 않고 엔진이 돌아올 때까지 기다렸다가 그 조각부터 이어서 합니다. 전원이 갑자기 끊겨 응답이 없는 경우에도 조각마다 시간 제한이 있어 멈춰 있지 않습니다. 패널 위쪽에 "엔진이 꺼져 있어 기다리는 중"이 표시됩니다.
+- **예비 엔진 (선택)**: 설정에서 예비 음성 인식 엔티티를 고르면, 주 엔진이 15분 넘게 꺼져 있을 때 최근 7일 녹음만 예비 엔진으로 먼저 받아씁니다. 주 엔진이 돌아오면 그 녹음들을 자동으로 다시 받아씁니다.
+- **Home Assistant 재시작**: 조각 단위로 저장하므로 받아쓰기도, 다시 받아쓰기도 멈춘 조각부터 이어집니다.
+- **녹음 폴더가 사라졌을 때**: 네트워크 저장소가 연결되지 않아 폴더가 비어 보이면 녹음을 오류로 표시하지 않고 기다립니다. 파일 하나만 없어진 경우에는 그 녹음만 "파일 없음"으로 두고, 파일이 다시 보이면 자동으로 대기열에 넣습니다.
+- **DB 손상**: 시작할 때 DB를 검사합니다. 손상됐으면 그 파일을 `notes.db.broken-…` 이름으로 남겨 두고 가장 최근의 정상 백업으로 되돌린 뒤 알림을 띄웁니다. 매일 만드는 백업도 검사를 통과해야 저장됩니다.
+- **다시 받아쓰기 전 보관본**: 대본을 대량으로 바꾸기 전에 자동 정리에서 지워지지 않는 백업(`notes-keep-before-redo.db`)을 하나 남깁니다. 새 엔진이 빈 답을 내면 예전에 받아쓴 말은 지우지 않습니다.
+- **엔진이 보낸 글 검사**: 한 조각의 글이 지나치게 길면 자르고, 같은 구절이 다섯 번 넘게 반복되면(Whisper가 가끔 그럽니다) 한 번으로 줄입니다.
+- **폴더 제한**: Home Assistant 설정 폴더, 시스템 폴더, 최상위 폴더는 녹음 폴더로 지정할 수 없습니다. 삭제는 녹음 폴더 안의 오디오 파일에만 동작합니다.
+
+Safeguards: per-piece time limits and waiting while the engine is off, an optional stand-in engine for recent recordings, resuming after restarts, waiting while a network share is unmounted, automatic restore of a damaged database from the newest good backup, and refusing to watch system folders.
+
 ## 엔진을 바꾼 뒤 다시 받아쓰기
 
 더 정확한 음성 인식 엔진으로 바꿨다면(예: 다른 PC에서 돌리는 Whisper large 모델을 Wyoming으로 연결), 예전 엔진이 받아쓴 녹음을 새 엔진으로 다시 받아쓸 수 있습니다.

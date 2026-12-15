@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -828,3 +829,128 @@ def test_old_five_point_importance_is_converted(tmp_path):
     store = db_mod.NoteDB(path)  # converted once only
     assert store.get_recording(rid)["importance"] == 70
     store.close()
+
+
+def test_engine_text_is_cut_and_loops_are_collapsed():
+    assert db_mod.tidy_engine_text("  네 알겠습니다  ") == "네 알겠습니다"
+    assert db_mod.tidy_engine_text("감사합니다. " * 40) == "감사합니다."
+    assert db_mod.tidy_engine_text("네 네 네") == "네 네 네"  # a few repeats are speech
+    assert len(db_mod.tidy_engine_text("가나다라마바사 아자차카 " * 5000)) <= db_mod.MAX_SEGMENT_CHARS
+    assert db_mod.tidy_engine_text("앞\x00뒤") == "앞뒤"
+
+
+def test_damaged_database_is_restored_from_backup(tmp_path):
+    path = tmp_path / "notes.db"
+    store = db_mod.NoteDB(str(path))
+    assert store.restored_from is None
+    rid = _done(store, "/m/a.m4a", "call", None, datetime(2026, 5, 1), ["계약금은 월요일에 보내기로 했습니다"])
+    store.set_refined(rid, "계약금 일정", [])
+    assert store.backup(date(2026, 5, 2))
+    store.close()
+
+    path.write_bytes(b"this is not a database any more" * 100)
+    for extra in ("-wal", "-shm"):
+        (tmp_path / f"notes.db{extra}").unlink(missing_ok=True)
+    store = db_mod.NoteDB(str(path))
+    assert store.restored_from == "notes-20260502.db"
+    assert store.get_recording(rid)["title"] == "계약금 일정"
+    assert [p.name for p in tmp_path.iterdir() if ".broken-" in p.name]  # kept, not deleted
+    store.close()
+
+    # No good backup: start empty instead of failing to load.
+    path.write_bytes(b"broken again" * 100)
+    (tmp_path / "backups" / "notes-20260502.db").write_bytes(b"also broken")
+    store = db_mod.NoteDB(str(path))
+    assert store.restored_from == "" and store.stats()["done"] == 0
+    store.close()
+
+
+def test_stand_in_engine_work_is_done_again(store):
+    a = _done(store, "/m/a.m4a", "call", None, datetime(2026, 5, 1), ["가나다"])
+    assert store.get_recording(a)["refined_at"] is None and store.stats()["redo"] == 0
+
+    # Finished by the stand-in while the chosen engine was off.
+    b = store.add_recording("/m/b.m4a", "b.m4a", 1, "call", None, datetime(2026, 5, 2))
+    store.set_plan(b, 30.0, [(0.0, 30.0)])
+    store.set_engine(b, "stt.small")
+    store.save_segment(b, 0, 0.0, 30.0, "대충 받아쓴 줄", 100)
+    store.finish(b, "stt.small", "stt.big")
+    # Started by the stand-in, finished by the chosen engine after it came back.
+    c = store.add_recording("/m/c.m4a", "c.m4a", 1, "call", None, datetime(2026, 5, 3))
+    store.set_plan(c, 60.0, [(0.0, 30.0), (30.0, 60.0)])
+    store.set_engine(c, "stt.small")
+    store.save_segment(c, 0, 0.0, 30.0, "대충", 50)
+    store.save_segment(c, 1, 30.0, 60.0, "제대로", 100)
+    store.finish(c, "stt.big", "stt.big")
+    # All of it by the chosen engine.
+    d = store.add_recording("/m/d.m4a", "d.m4a", 1, "call", None, datetime(2026, 5, 4))
+    store.set_plan(d, 30.0, [(0.0, 30.0)])
+    store.save_segment(d, 0, 0.0, 30.0, "제대로 받아쓴 줄", 100)
+    store.finish(d, "stt.big", "stt.big")
+
+    assert store.stats()["redo"] == 2
+    assert store.next_redo()["id"] == c
+    # The refine step leaves text alone that is about to be replaced.
+    assert [r["id"] for r in store.refine_queue()["recordings"]] == [d, a]
+    assert store.refine_queue()["remaining"] == 2
+
+
+def test_redo_never_wipes_words_with_an_empty_answer(store, monkeypatch):
+    monkeypatch.setattr(db_mod, "EMPTY_CHARS", 8)
+    rid = _done(store, "/m/a.m4a", "call", None, datetime(2026, 5, 1), ["내일 오후 세 시에 뵙겠습니다", "네"])
+    assert not store.redo_segment(rid, 0, 0.0, 30.0, "  ")
+    assert store.redo_segment(rid, 1, 30.0, 60.0, "")  # there was next to nothing anyway
+    assert store.redo_segment(rid, 0, 0.0, 30.0, "내일 오후 3시에 뵙겠습니다")
+    lines = store.transcript(rid)
+    assert [line["text"] for line in lines] == ["내일 오후 3시에 뵙겠습니다", ""]
+
+
+def test_storage_gone_is_not_the_recordings_fault(store, tmp_path):
+    watched = tmp_path / "rec"
+    watched.mkdir()
+    file = watched / "a.m4a"
+    file.write_bytes(b"1")
+    gone = watched / "b.m4a"
+    folders = [str(watched)]
+    assert scanner.storage_problem(str(file), folders) is None
+    assert scanner.storage_problem(str(gone), folders) == "missing"
+    file.unlink()
+    # An unmounted share looks like an empty folder (or none at all).
+    assert scanner.storage_problem(str(gone), folders) == "storage"
+    assert scanner.storage_problem(str(gone), [str(tmp_path / "nowhere")]) == "missing"
+    assert scanner.storage_problem(str(tmp_path / "nowhere" / "x.m4a"), [str(tmp_path / "nowhere")]) == "storage"
+
+    rid = store.add_recording(str(gone), "b.m4a", 1, "call", None, datetime(2026, 5, 1))
+    other = store.add_recording("/m/c.m4a", "c.m4a", 1, "call", None, datetime(2026, 5, 2))
+    store.fail(rid, db_mod.MISSING_ERROR)
+    store.fail(other, "ffmpeg could not decode it")
+    assert store.requeue_found([str(gone), "/m/c.m4a"]) == 1  # only the missing one
+    assert store.next_job()["id"] == rid and store.stats()["error"] == 1
+
+
+def test_folders_that_may_never_be_watched(tmp_path):
+    config = tmp_path / "config"
+    (config / "www").mkdir(parents=True)
+    media = tmp_path / "media" / "calls"
+    media.mkdir(parents=True)
+    assert not scanner.unsafe_folder(str(media), str(config))
+    assert scanner.unsafe_folder(str(config), str(config))
+    assert scanner.unsafe_folder(str(config / "www"), str(config))
+    assert scanner.unsafe_folder(str(tmp_path), str(config))  # holds the config folder
+    assert scanner.unsafe_folder(os.path.abspath(os.sep), str(config))
+    # Only recordings are ever deleted, even inside a watched folder.
+    text = media / "notes.txt"
+    text.write_text("x")
+    assert scanner.delete_file(str(text), [str(media)]) is None and text.exists()
+
+
+def test_kept_backup_before_transcripts_are_replaced(store):
+    _done(store, "/m/a.m4a", "call", None, datetime(2026, 5, 1), ["가나다"])
+    assert not store.keep_backup_if_redo()  # nothing is being replaced
+    assert store.backup(date(2026, 5, 1))
+    assert store.mark_redo("stt.new", True) == 1
+    assert store.keep_backup_if_redo() and not store.keep_backup_if_redo()
+    for day in range(2, 12):
+        store.backup(date(2026, 5, day))
+    names = sorted(os.listdir(store.backup_dir))
+    assert db_mod.KEEP_BEFORE_REDO in names and len(names) == db_mod.BACKUPS_KEPT + 1

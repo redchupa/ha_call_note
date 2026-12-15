@@ -43,9 +43,60 @@ def scan_folders(folders: list[str], extensions: tuple[str, ...]) -> dict[str, F
     return found
 
 
+_AUDIO_SUFFIXES = (".m4a", ".mp3", ".amr", ".3gp", ".aac", ".ogg", ".opus", ".wav", ".flac", ".mp4")
+
+
+def unsafe_folder(folder: str, config_dir: str) -> bool:
+    """A folder this integration must never watch (and so never delete in): the
+    file system root, a system folder, or Home Assistant's own configuration
+    folder and anything above or inside it."""
+    try:
+        real = os.path.realpath(folder)
+        conf = os.path.realpath(config_dir)
+    except (OSError, ValueError):
+        return True
+    if real == os.path.dirname(real):  # the root itself
+        return True
+    try:
+        if os.path.commonpath([real, conf]) in (real, conf):
+            return True
+    except ValueError:  # different drives
+        pass
+    first = real.replace("\\", "/").strip("/").split("/")[0].lower()
+    return first in {"ssl", "backup", "addons", "addon_configs", "etc", "bin", "usr", "proc", "sys", "dev", "root", "boot", "lib"}
+
+
+def storage_problem(path: str, folders: list[str]) -> str | None:
+    """Why a recording's file could not be read.
+
+    None: the file is there (the file itself is bad). 'missing': the file is
+    gone but its folder is fine. 'storage': the watched folder cannot be read
+    or is empty, as when a network share is not mounted. Then nothing is wrong
+    with the recording and it must wait.
+    """
+    if os.path.isfile(path):
+        return None
+    for folder in folders:
+        try:
+            inside = os.path.commonpath([os.path.abspath(folder), os.path.abspath(path)]) == os.path.abspath(folder)
+        except ValueError:
+            inside = False
+        if not inside:
+            continue
+        try:
+            with os.scandir(folder) as entries:
+                usable = any(True for _ in entries)
+        except OSError:
+            usable = False
+        return "missing" if usable else "storage"
+    return "missing"
+
+
 def delete_file(path: str, folders: list[str]) -> int | None:
     """Delete one audio file inside a watched folder. Returns the bytes freed,
     0 when the file was already gone, None when it may not or could not be deleted."""
+    if not path.lower().endswith(_AUDIO_SUFFIXES):
+        return None  # only ever recordings, whatever a database row says
     if not os.path.lexists(path):
         return 0
     real = playable_path(path, folders)

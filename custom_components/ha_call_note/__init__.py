@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import os
 
 import voluptuous as vol
 
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
@@ -29,6 +31,8 @@ from .const import (
 from .db import NoteDB
 from .engine import CallNoteEngine
 from .panel import async_remove_panel, async_setup_panel
+
+_LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = [Platform.SENSOR]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -96,6 +100,22 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 async def async_setup_entry(hass: HomeAssistant, entry: CallNoteConfigEntry) -> bool:
     db_dir = entry.options.get(CONF_DB_DIR) or entry.data.get(CONF_DB_DIR) or hass.config.path(DOMAIN)
     db = await hass.async_add_executor_job(NoteDB, os.path.join(db_dir, "notes.db"))
+    if db.restored_from is not None:
+        _LOGGER.error(
+            "The notes database was damaged and set aside; %s",
+            f"restored from backup {db.restored_from}" if db.restored_from else "no good backup was found",
+        )
+        persistent_notification.async_create(
+            hass,
+            (
+                f"통화 노트 DB가 손상되어 백업({db.restored_from})으로 되돌렸습니다. 그 뒤에 받아쓴 녹음은 다시 받아씁니다."
+                if db.restored_from
+                else "통화 노트 DB가 손상되었고 쓸 수 있는 백업이 없어 새로 시작했습니다. 녹음 파일은 그대로이며 다시 받아씁니다."
+            )
+            + " 손상된 파일은 같은 폴더에 notes.db.broken-… 이름으로 남겨 두었습니다.",
+            title="통화 노트",
+            notification_id=f"{DOMAIN}_db_restored",
+        )
     engine = CallNoteEngine(hass, entry, db)
     entry.runtime_data = CallNoteData(db=db, engine=engine)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

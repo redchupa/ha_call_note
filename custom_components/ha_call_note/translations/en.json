@@ -12,19 +12,22 @@
           "active_start": "Work from (hour)",
           "active_end": "Work until (hour)",
           "db_dir": "Transcript database folder",
-          "todo_entity": "To-do list for things to do (optional)"
+          "todo_entity": "To-do list for things to do (optional)",
+          "fallback_stt_entity": "Stand-in speech-to-text entity (optional)"
         },
         "data_description": {
           "stt_entity": "Pick a local engine such as the Whisper app. A cloud engine would send your recordings outside your home.",
           "folders": "For example /media/recordings. Subfolders are included.",
           "active_start": "Same value in both hour fields means any time.",
-          "db_dir": "Transcripts are stored here. If this folder is in your backups, so are your transcripts."
+          "db_dir": "Transcripts are stored here. If this folder is in your backups, so are your transcripts.",
+          "fallback_stt_entity": "While the engine above is off, recordings of the last 7 days are transcribed with this one first, and again once the engine above is back."
         }
       }
     },
     "error": {
       "no_folders": "Enter at least one folder.",
-      "folder_not_found": "One of the folders does not exist."
+      "folder_not_found": "One of the folders does not exist.",
+      "folder_not_allowed": "This folder cannot be used. The Home Assistant configuration folder and system folders cannot be recording folders."
     },
     "abort": {
       "single_instance_allowed": "Call Note is already set up."
@@ -42,13 +45,18 @@
           "active_start": "Work from (hour)",
           "active_end": "Work until (hour)",
           "db_dir": "Transcript database folder",
-          "todo_entity": "To-do list for things to do (optional)"
+          "todo_entity": "To-do list for things to do (optional)",
+          "fallback_stt_entity": "Stand-in speech-to-text entity (optional)"
+        },
+        "data_description": {
+          "fallback_stt_entity": "While the engine above is off, recordings of the last 7 days are transcribed with this one first, and again once the engine above is back."
         }
       }
     },
     "error": {
       "no_folders": "Enter at least one folder.",
-      "folder_not_found": "One of the folders does not exist."
+      "folder_not_found": "One of the folders does not exist.",
+      "folder_not_allowed": "This folder cannot be used. The Home Assistant configuration folder and system folders cannot be recording folders."
     }
   },
   "entity": {

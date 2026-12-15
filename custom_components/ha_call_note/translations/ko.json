@@ -12,19 +12,22 @@
           "active_start": "처리 시작 시각 (시)",
           "active_end": "처리 종료 시각 (시)",
           "db_dir": "대본 DB 저장 폴더",
-          "todo_entity": "할 일을 넣을 목록 (선택)"
+          "todo_entity": "할 일을 넣을 목록 (선택)",
+          "fallback_stt_entity": "예비 음성 인식 엔티티 (선택)"
         },
         "data_description": {
           "stt_entity": "Whisper 앱 같은 로컬 엔진을 고르세요. 클라우드 엔진을 고르면 녹음이 집 밖으로 전송됩니다.",
           "folders": "예: /media/recordings. 하위 폴더도 함께 확인합니다.",
           "active_start": "시작과 종료를 같은 값으로 두면 시간 제한 없이 처리합니다.",
-          "db_dir": "대본이 여기에 저장됩니다. 이 폴더가 백업에 포함되면 대본도 백업에 들어갑니다."
+          "db_dir": "대본이 여기에 저장됩니다. 이 폴더가 백업에 포함되면 대본도 백업에 들어갑니다.",
+          "fallback_stt_entity": "위 엔진이 꺼져 있을 때 최근 7일 녹음만 이 엔진으로 먼저 받아씁니다. 위 엔진이 돌아오면 다시 받아씁니다."
         }
       }
     },
     "error": {
       "no_folders": "폴더를 하나 이상 입력하세요.",
-      "folder_not_found": "없는 폴더가 있습니다."
+      "folder_not_found": "없는 폴더가 있습니다.",
+      "folder_not_allowed": "이 폴더는 쓸 수 없습니다. Home Assistant 설정 폴더나 시스템 폴더는 녹음 폴더로 지정할 수 없습니다."
     },
     "abort": {
       "single_instance_allowed": "통화 노트는 이미 설정되어 있습니다."
@@ -42,13 +45,18 @@
           "active_start": "처리 시작 시각 (시)",
           "active_end": "처리 종료 시각 (시)",
           "db_dir": "대본 DB 저장 폴더",
-          "todo_entity": "할 일을 넣을 목록 (선택)"
+          "todo_entity": "할 일을 넣을 목록 (선택)",
+          "fallback_stt_entity": "예비 음성 인식 엔티티 (선택)"
+        },
+        "data_description": {
+          "fallback_stt_entity": "위 엔진이 꺼져 있을 때 최근 7일 녹음만 이 엔진으로 먼저 받아씁니다. 위 엔진이 돌아오면 다시 받아씁니다."
         }
       }
     },
     "error": {
       "no_folders": "폴더를 하나 이상 입력하세요.",
-      "folder_not_found": "없는 폴더가 있습니다."
+      "folder_not_found": "없는 폴더가 있습니다.",
+      "folder_not_allowed": "이 폴더는 쓸 수 없습니다. Home Assistant 설정 폴더나 시스템 폴더는 녹음 폴더로 지정할 수 없습니다."
     }
   },
   "entity": {
