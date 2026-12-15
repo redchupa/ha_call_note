@@ -48,7 +48,7 @@ DEVICE_MANUFACTURER = "우*만"
 DEVICE_MODEL = "토스 1000-1261-7813"
 DEVICE_SW_VERSION = "커피 한잔은 사랑입니다"
 
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 PANEL_URL = "call-note"
 PANEL_TITLE = "통화 노트"
 PANEL_ICON = "mdi:phone-message"

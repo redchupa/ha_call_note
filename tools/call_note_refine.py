@@ -129,7 +129,10 @@ def split_kind(value: Any) -> dict[str, str]:
     top = value.split(".", 1)[0]
     if top not in CATEGORIES:
         return {}
-    return {"category": top, "subcategory": value} if "." in value else {"category": top}
+    # A finer kind is only letters after one dot; anything else is left out, so a
+    # slip in it cannot make Call Note refuse the title and corrections with it.
+    fine = value.split(".", 1)[1] if "." in value else ""
+    return {"category": top, "subcategory": value} if fine.replace("_", "").isalnum() else {"category": top}
 IMPORTANCE_PARTS = {"money": 25, "promise": 20, "info": 20, "relation": 15, "unique": 10, "density": 10}
 
 

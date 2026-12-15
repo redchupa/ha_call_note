@@ -45,6 +45,10 @@ async def async_setup_entry(
     )
 
 
+# entry id -> the count that is being made right now, shared by the sensors
+_STATS_JOBS: dict[str, Any] = {}
+
+
 class CallNoteSensor(SensorEntity):
     """Base: refresh from the database whenever the engine signals a change."""
 
@@ -75,9 +79,12 @@ class CallNoteSensor(SensorEntity):
         self.async_schedule_update_ha_state(True)
 
     async def async_update(self) -> None:
-        self._stats = await self.hass.async_add_executor_job(
-            self._entry.runtime_data.db.stats
-        )
+        # The sensors are refreshed together: one count serves all of them.
+        job = _STATS_JOBS.get(self._entry.entry_id)
+        if job is None or job.done():
+            job = self.hass.async_add_executor_job(self._entry.runtime_data.db.stats)
+            _STATS_JOBS[self._entry.entry_id] = job
+        self._stats = await job
 
 
 class QueueSensor(CallNoteSensor):

@@ -283,6 +283,7 @@ function themeVars(name, font) {
     --cn-on-primary: ${t.onPrimary}; --cn-scale: ${scale};`;
 }
 
+const FOLLOW_PAUSE_MS = 6000; // "따라가기" waits this long after the owner scrolled by hand
 const MIN_LINES_HEIGHT = 260; // px; a shorter transcript box is not worth scrolling in
 
 const STYLE = `
@@ -293,7 +294,41 @@ const STYLE = `
 header { display: flex; align-items: center; gap: 4px; height: var(--header-height, 56px); padding: 0 8px 0 4px; flex: none;
   background: var(--cn-head); color: var(--cn-head-text); border-bottom: 1px solid var(--cn-divider); position: relative; }
 header h1 { font-size: 20px; font-weight: 400; margin: 0 0 0 12px; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-header .stats { font-size: 13px; opacity: .85; white-space: nowrap; }
+header .stats { font-size: 13px; opacity: .85; white-space: nowrap; min-width: 0; flex: 0 1 auto; overflow: hidden;
+  text-overflow: ellipsis; cursor: pointer; }
+header .stats.open { position: absolute; top: 100%; left: 0; right: 0; z-index: 8; white-space: normal; opacity: 1;
+  background: var(--cn-card); color: var(--cn-text); padding: 10px 14px; line-height: 1.7; border-bottom: 1px solid var(--cn-divider);
+  box-shadow: 0 6px 16px rgba(0,0,0,.18); }
+.scrim { position: fixed; inset: 0; z-index: 9; background: rgba(0,0,0,.25); }
+.toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 30; max-width: calc(100vw - 32px);
+  background: var(--cn-text); color: var(--cn-bg); padding: 9px 16px; border-radius: 20px; font-size: 14px;
+  box-shadow: 0 6px 18px rgba(0,0,0,.3); text-align: center; }
+.toast.err { background: var(--error-color, #db4437); color: #fff; }
+#moreChip { display: none; }
+input[type="search"]::-webkit-search-cancel-button { display: none; }
+/* ---- phone ---- */
+.app.narrow header h1 { margin-left: 4px; font-size: 18px; flex: 0 0 auto; }
+.app.narrow header .stats { flex: 1 1 0; font-size: 12px; }
+.app.narrow .toolbar { padding: 8px 8px 6px; gap: 8px; }
+.app.narrow .search { flex-wrap: wrap; height: auto; border-radius: 18px; padding: 4px 6px; }
+.app.narrow .search input { order: 1; min-height: 40px; padding-left: 8px; }
+.app.narrow .search #clear { order: 2; }
+.app.narrow .search #go { order: 3; }
+.app.narrow .search .mode { order: 4; flex: 0 0 100%; margin: 2px 0 2px; }
+.app.narrow .search .mode button { flex: 1; min-height: 34px; }
+.app.narrow #moreChip { display: inline-flex; align-items: center; }
+.app.narrow #kinds:not(.open) > .xtra { display: none; }
+.app.narrow #kinds .note { flex-basis: 100%; text-align: right; }
+.app.narrow .menu { right: 4px; }
+@media (pointer: coarse) {
+  .chip, .sel, .dates input, .num { min-height: 38px; }
+  .mode button { min-height: 34px; }
+  .line button.ed, .gl-row button.icon { width: 40px; height: 40px; }
+  .controls label { min-height: 36px; padding: 0 4px; }
+  /* iOS zooms the page when a field with smaller text gets the focus */
+  input, textarea, select { font-size: 16px !important; }
+  .editor .hint { display: none; }
+}
 .toolbar { padding: 12px 16px 8px; display: flex; flex-direction: column; gap: 10px; flex: none; }
 .search { display: flex; align-items: center; gap: 6px; background: var(--cn-card); border-radius: 24px;
   padding: 0 6px 0 6px; height: 48px; border: 1px solid var(--cn-divider); }
@@ -334,6 +369,16 @@ button.icon:hover { background: rgba(127,127,127,.15); }
    box that scrolls on its own. The player stays in view. */
 .detail.flow .card { height: auto; min-height: 100%; overflow: visible; }
 .detail.flow .lines { flex: none; overflow: visible; padding-bottom: 56px; }
+.detail.flow .controls { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+.detail.flow .controls > * { flex: none; }
+.detail.flow .controls .grow { display: none; }
+.manage > summary { display: none; }
+.body.narrow .manage > summary { display: flex; align-items: center; gap: 6px; padding: 10px 14px 2px; font-size: 13px;
+  color: var(--cn-text2); cursor: pointer; list-style: none; }
+.body.narrow .manage > summary::-webkit-details-marker { display: none; }
+.body.narrow .manage > summary::before { content: "▸"; }
+.body.narrow .manage[open] > summary::before { content: "▾"; }
+.body.narrow .manage > summary b { font-weight: 500; color: var(--cn-text); }
 .detail.flow .player { position: sticky; top: 0; z-index: 2; background: var(--cn-card, var(--card-background-color, #fff)); }
 .body.narrow .dhead { flex-wrap: wrap; }
 .body.narrow .dhead .t { order: 9; flex: 0 0 100%; }
@@ -355,7 +400,7 @@ button.icon:hover { background: rgba(127,127,127,.15); }
 .name { font-weight: 500; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .title { margin-top: 2px; line-height: 1.45; }
 .meta { font-size: calc(13px * var(--cn-scale)); color: var(--cn-text2); margin-top: 2px; }
-.badge { font-size: 11px; padding: 2px 8px; border-radius: 10px; background: rgba(127,127,127,.18); white-space: nowrap; }
+.badge { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: rgba(127,127,127,.18); white-space: nowrap; }
 .badge.busy { background: rgba(var(--cn-rgb), .2); color: var(--cn-primary); }
 .badge.bad { background: rgba(219,68,55,.18); color: var(--error-color, #db4437); }
 .badge.ok { background: rgba(var(--cn-rgb), .14); color: var(--cn-primary); }
@@ -385,7 +430,9 @@ audio { width: 100%; }
 .warn { font-size: 13px; color: var(--cn-text2); padding: 8px 14px 0; }
 .err { color: var(--error-color, #db4437); }
 .lines { overflow-y: auto; flex: 1; padding: 6px 0 24px; }
-.line { display: flex; gap: 10px; padding: 6px 14px; cursor: pointer; line-height: 1.6; border-left: 3px solid transparent; }
+.line { display: flex; gap: 10px; padding: 6px 14px; cursor: pointer; line-height: 1.6; border-left: 3px solid transparent;
+  content-visibility: auto; contain-intrinsic-size: auto 44px; }
+.line.editing { content-visibility: visible; }
 .line:hover { background: rgba(127,127,127,.08); }
 .line.now { background: rgba(var(--cn-rgb), .12); border-left-color: var(--cn-primary); }
 .line.focus { outline: 2px solid var(--cn-mark); outline-offset: -2px; }
@@ -524,11 +571,22 @@ class HaCallNotePanel extends HTMLElement {
     this._statsTimer = setInterval(() => this._refreshStats(), 60000);
     this._onResize = () => this._applyLayout();
     window.addEventListener("resize", this._onResize);
+    if (window.ResizeObserver) {
+      this._sizeWatch = new ResizeObserver(() => this._applyLayout());
+      this._sizeWatch.observe(this);
+    }
+    // Phone: the system back button closes the open recording instead of leaving the panel.
+    this._onPop = () => {
+      if (this._detail) this._closeDetail(true);
+    };
+    window.addEventListener("popstate", this._onPop);
   }
 
   disconnectedCallback() {
     clearInterval(this._statsTimer);
     window.removeEventListener("resize", this._onResize);
+    window.removeEventListener("popstate", this._onPop);
+    this._sizeWatch?.disconnect();
   }
 
   _ws(msg) {
@@ -560,6 +618,7 @@ class HaCallNotePanel extends HTMLElement {
           <div class="menu" id="themeMenu" hidden></div>
           <div class="menu wide" id="glossMenu" hidden></div>
           <div class="menu wide" id="setMenu" hidden></div>
+          <div class="scrim" id="scrim" hidden></div>
         </header>
         <div class="toolbar">
           <div class="search">
@@ -577,21 +636,21 @@ class HaCallNotePanel extends HTMLElement {
             <button class="chip" data-kind="call">통화</button>
             <button class="chip" data-kind="voice">음성 메모</button>
             <button class="chip" data-kind="other">기타</button>
-            <span class="sep"></span>
             <button class="chip" id="starChip" data-star="1" title="별표한 녹음만">★ 별표</button>
-            <select class="sel" id="impSel" title="고른 점수 이상인 녹음만 보기"><option value="">중요도 전체</option>${IMPORTANCE_STEPS.map((n) => `<option value="${n}">${n}점 이상</option>`).join("")}</select>
-            <select class="sel" id="catSel" title="통화 종류로 골라 보기"><option value="">종류 전체</option></select>
-            <select class="sel" id="dirSel" title="내가 건 전화인지 받은 전화인지로 골라 보기 (첫 마디로 추정한 것 포함)"><option value="">발신·수신 전체</option><option value="out">↗ 내가 건 전화</option><option value="in">↙ 받은 전화</option></select>
-            <button class="chip" id="archChip" data-arch="1" title="다시 볼 필요 없다고 정리된 녹음 (광고·스팸·내용 없음 등)">정리함</button>
-            <button class="chip" id="peopleChip" data-people="1" title="상대별로 모아 보기">상대별</button>
+            <button class="chip" id="moreChip" data-more="1" aria-expanded="false" title="중요도·종류·발신수신·정리함·상대별·날짜 조건">조건 ▾</button>
+            <select class="sel xtra" id="impSel" title="고른 점수 이상인 녹음만 보기"><option value="">중요도 전체</option>${IMPORTANCE_STEPS.map((n) => `<option value="${n}">${n}점 이상</option>`).join("")}</select>
+            <select class="sel xtra" id="catSel" title="통화 종류로 골라 보기"><option value="">종류 전체</option></select>
+            <select class="sel xtra" id="dirSel" title="내가 건 전화인지 받은 전화인지로 골라 보기 (첫 마디로 추정한 것 포함)"><option value="">발신·수신 전체</option><option value="out">↗ 내가 건 전화</option><option value="in">↙ 받은 전화</option></select>
+            <button class="chip xtra" id="archChip" data-arch="1" title="다시 볼 필요 없다고 정리된 녹음 (광고·스팸·내용 없음 등)">정리함</button>
+            <button class="chip xtra" id="peopleChip" data-people="1" title="상대별로 모아 보기">상대별</button>
             <button class="chip who on" id="whoChip" data-clearwho="1" title="이 상대만 보는 중. 누르면 해제" hidden></button>
-            <span class="sep"></span>
-            <button class="chip on" data-preset="all">모든 날짜</button>
-            <button class="chip" data-preset="today">오늘</button>
-            <button class="chip" data-preset="week">최근 7일</button>
-            <button class="chip" data-preset="month">이번 달</button>
-            <button class="chip" data-preset="year">올해</button>
-            <span class="dates"><input type="date" id="from" title="시작 날짜"> ~ <input type="date" id="to" title="끝 날짜"></span>
+            <span class="sep xtra"></span>
+            <button class="chip xtra on" data-preset="all">모든 날짜</button>
+            <button class="chip xtra" data-preset="today">오늘</button>
+            <button class="chip xtra" data-preset="week">최근 7일</button>
+            <button class="chip xtra" data-preset="month">이번 달</button>
+            <button class="chip xtra" data-preset="year">올해</button>
+            <span class="dates xtra"><input type="date" id="from" title="시작 날짜"> ~ <input type="date" id="to" title="끝 날짜"></span>
             <span class="note" id="note"></span>
           </div>
           <div class="row archbar" id="archBar" hidden></div>
@@ -600,9 +659,11 @@ class HaCallNotePanel extends HTMLElement {
           <div class="list" id="list"></div>
           <div class="detail" id="detail">${this._placeholder()}</div>
         </div>
+        <div class="toast" id="toast" role="status" hidden></div>
       </div>`;
     this._applyTheme();
     this._setPlaceholder();
+    this._labelButtons(root);
 
     this._menu = document.createElement("ha-menu-button");
     this._menu.hass = this._hass;
@@ -654,9 +715,29 @@ class HaCallNotePanel extends HTMLElement {
       sel.classList.toggle("on", !!sel.value);
       this._run();
     });
+    this._$("stats").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this._$("stats").classList.toggle("open");
+    });
+    this._$("scrim").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this._closeMenus();
+    });
+    this._$("detail").addEventListener("click", (ev) => {
+      if (ev.target.closest("[data-back]")) this._goBack();
+    });
+    for (const name of ["wheel", "touchmove"]) {
+      this._$("detail").addEventListener(name, () => { this._userScrollAt = Date.now(); }, { passive: true });
+    }
     this._$("kinds").addEventListener("click", (ev) => {
       const chip = ev.target.closest(".chip");
       if (!chip) return;
+      if (chip.dataset.more) {
+        const open = this._$("kinds").classList.toggle("open");
+        chip.setAttribute("aria-expanded", String(open));
+        this._syncMoreChip();
+        return;
+      }
       if (chip.dataset.arch) {
         this._archived = !this._archived;
         chip.classList.toggle("on", this._archived);
@@ -712,11 +793,10 @@ class HaCallNotePanel extends HTMLElement {
     });
     this._$("setBtn").addEventListener("click", (ev) => {
       ev.stopPropagation();
-      this._$("themeMenu").hidden = true;
-      this._$("glossMenu").hidden = true;
-      const menu = this._$("setMenu");
-      menu.hidden = !menu.hidden;
-      if (!menu.hidden) this._renderSettings();
+      if (this._toggleMenu("setMenu")) {
+        this._$("setMenu").innerHTML = `<div class="gl-msg">불러오는 중…</div>`;
+        this._renderSettings();
+      }
     });
     this._$("setMenu").addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -726,11 +806,10 @@ class HaCallNotePanel extends HTMLElement {
     });
     this._$("glossBtn").addEventListener("click", (ev) => {
       ev.stopPropagation();
-      this._$("themeMenu").hidden = true;
-      this._$("setMenu").hidden = true;
-      const menu = this._$("glossMenu");
-      menu.hidden = !menu.hidden;
-      if (!menu.hidden) this._renderGlossary();
+      if (this._toggleMenu("glossMenu")) {
+        this._$("glossMenu").innerHTML = `<div class="gl-msg">불러오는 중…</div>`;
+        this._renderGlossary();
+      }
     });
     this._$("glossMenu").addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -745,11 +824,11 @@ class HaCallNotePanel extends HTMLElement {
     this._$("glossMenu").addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" && ev.target.tagName === "INPUT") this._glossarySave();
     });
-    this.shadowRoot.addEventListener("click", () => {
-      this._$("themeMenu").hidden = true;
-      this._$("glossMenu").hidden = true;
-      this._$("setMenu").hidden = true;
+    this.shadowRoot.addEventListener("click", () => this._$("stats").classList.remove("open"));
+    this.shadowRoot.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && !this._$("scrim").hidden) this._closeMenus();
     });
+    this._$("themeMenu").addEventListener("click", (ev) => ev.stopPropagation());
     this._$("list").addEventListener("click", (ev) => this._onListClick(ev));
     this._$("list").addEventListener("change", (ev) => {
       if (ev.target.id === "personRule" && this._who) this._setRule(this._who, ev.target.value);
@@ -776,11 +855,47 @@ class HaCallNotePanel extends HTMLElement {
   }
 
   _toggleThemeMenu() {
-    this._$("glossMenu").hidden = true;
-    this._$("setMenu").hidden = true;
-    const menu = this._$("themeMenu");
-    menu.hidden = !menu.hidden;
-    if (!menu.hidden) this._renderThemeMenu();
+    if (this._toggleMenu("themeMenu")) this._renderThemeMenu();
+  }
+
+  // One header menu at a time. A tap outside only closes it: the dimmed layer
+  // takes the tap, so nothing underneath is pressed by accident.
+  _toggleMenu(id) {
+    const open = this._$(id).hidden;
+    this._closeMenus();
+    this._$(id).hidden = !open;
+    this._$("scrim").hidden = !open;
+    return open;
+  }
+
+  _closeMenus() {
+    for (const id of ["themeMenu", "glossMenu", "setMenu"]) this._$(id).hidden = true;
+    this._$("scrim").hidden = true;
+  }
+
+  _toast(text, bad = false) {
+    const el = this._$("toast");
+    if (!el) return;
+    el.textContent = text;
+    el.className = `toast${bad ? " err" : ""}`;
+    el.hidden = false;
+    clearTimeout(this._toastTimer);
+    this._toastTimer = setTimeout(() => { el.hidden = true; }, bad ? 4000 : 2200);
+  }
+
+  // Phone: the extra conditions are folded away; the chip says how many are on.
+  _syncMoreChip() {
+    const chip = this._$("moreChip");
+    if (!chip) return;
+    const on = [this._minImp, this._category, this._direction, this._archived, this._people, this._from || this._to].filter(Boolean).length;
+    const open = this._$("kinds").classList.contains("open");
+    chip.textContent = `조건${on ? ` ${on}` : ""} ${open ? "▴" : "▾"}`;
+    chip.classList.toggle("on", on > 0 && !open);
+  }
+
+  // Screen readers and long-press help read aria-label; the buttons only had a hover title.
+  _labelButtons(root) {
+    root.querySelectorAll("button[title]:not([aria-label])").forEach((b) => b.setAttribute("aria-label", b.title));
   }
 
   _renderThemeMenu() {
@@ -801,8 +916,14 @@ class HaCallNotePanel extends HTMLElement {
   _applyLayout() {
     const body = this._$("body");
     if (!body) return;
-    body.classList.toggle("narrow", this._narrow || window.innerWidth < 800);
+    // The panel's own width: with Home Assistant's sidebar open it is much narrower than the window.
+    const width = this.getBoundingClientRect().width || window.innerWidth;
+    const narrow = width < 800;
+    body.classList.toggle("narrow", narrow);
+    this._$("app").classList.toggle("narrow", narrow);
     body.classList.toggle("has-detail", !!this._detail);
+    const manage = this._$("manage");
+    if (manage && !narrow) manage.open = true;
     this._fitDetail();
   }
 
@@ -829,11 +950,12 @@ class HaCallNotePanel extends HTMLElement {
       if (s.redo) parts.push(`다시 받아쓰기 대기 ${s.redo.toLocaleString()}`);
       if (s.last_backup) parts.push(`백업 ${s.last_backup.slice(5).replace("-", "/")}`);
       const eng = { down: "⚠ 음성 인식 엔진이 꺼져 있어 기다리는 중", fallback: "⚠ 주 엔진이 꺼져 있어 최근 녹음만 예비 엔진으로 처리 중", storage: "⚠ 녹음 폴더를 읽을 수 없어 기다리는 중" }[s.engine?.state];
-      if (eng) parts.push(eng);
+      if (eng) parts.unshift(eng); // first, so a narrow header does not cut it off
       if (s.engine?.purge_days) parts.push(`정리함 음성은 ${s.engine.purge_days}일 뒤 자동 삭제`);
       const mean = this._$("meanMode");
       if (mean) mean.hidden = !s.engine?.semantic;
       this._$("stats").textContent = parts.join(" · ");
+      this._$("stats").title = "누르면 전부 보여요";
     } catch (_err) {
       /* stats are decoration; the list shows the real error */
     }
@@ -853,8 +975,8 @@ class HaCallNotePanel extends HTMLElement {
           for (const s of c.subs) SUB_LABEL[s.subcategory] = s.label;
         }
         this._taxonomyLoaded = true;
-        if (!this._people) this._renderList();
-        this._renderImpRow();
+        if (!this._people && (this._recordings.length || this._hits)) this._renderList();
+        if (!this._$("impRow")?.querySelector("[data-del='audio'], [data-del='all']")) this._renderImpRow();
       }
       const res = await this._ws({ type: `${DOMAIN}/categories`, archived: this._archived });
       const counts = {};
@@ -862,7 +984,11 @@ class HaCallNotePanel extends HTMLElement {
         counts[c.category] = c.count;
         for (const s of c.subs || []) counts[s.subcategory] = s.count;
       }
-      sel.innerHTML = `<option value="">종류 전체</option>` + categoryOptions(this._category, counts);
+      const html = `<option value="">종류 전체</option>` + categoryOptions(this._category, counts);
+      // Every minute: leave the box alone when nothing changed or while it is being used.
+      if (html === this._catHtml || this.shadowRoot.activeElement === sel) return;
+      this._catHtml = html;
+      sel.innerHTML = html;
       sel.value = this._category;
     } catch (_err) {
       /* the filter keeps its old options */
@@ -919,6 +1045,11 @@ class HaCallNotePanel extends HTMLElement {
     const row = this._$("impRow");
     const rec = this._detail?.rec;
     if (!row || !rec) return;
+    const sum = this._$("manageSum");
+    if (sum) {
+      const kind = SUB_LABEL[rec.subcategory] || CATEGORY_LABEL[rec.category] || "종류 없음";
+      sum.innerHTML = `<b>중요도 ${rec.importance || "–"}</b> · ${esc(kind)}${rec.archived === 1 ? " · 정리함" : ""} · 눌러서 바꾸기·정리·삭제`;
+    }
     if (confirm) {
       row.innerHTML = `<span>음성 파일을 지우면 되돌릴 수 없어요.</span>
         <button class="chip danger" data-del="audio" title="대본·요약은 남아서 계속 검색돼요">음성만 삭제 (대본 유지)</button>
@@ -962,9 +1093,13 @@ class HaCallNotePanel extends HTMLElement {
     if (!rec || !t) return;
     try {
       if (t.id === "ruleSet") {
-        await this._setRule(rec.who, t.value);
-        this._detail.segments = null;
-        this._openDetail(rec.id, null, undefined, "");
+        if (!(await this._setRule(rec.who, t.value))) throw new Error("규칙을 저장하지 못했어요");
+        // The rule can change the score and put the recording away: read those again, keep the player.
+        const data = await this._ws({ type: `${DOMAIN}/transcript`, recording_id: rec.id });
+        if (this._detail?.rec.id === rec.id) {
+          this._detail.rec = data.recording;
+          this._renderImpRow();
+        }
         return;
       }
       if (t.id === "impNum") {
@@ -1013,7 +1148,7 @@ class HaCallNotePanel extends HTMLElement {
         rec.archived = archived ? 1 : 0;
         this._renderImpRow();
         this._refreshStats();
-        this._run();
+        this._refreshKeep();
       } else if (b.dataset.del === "ask") {
         this._renderImpRow(true);
       } else if (b.dataset.del === "no") {
@@ -1028,7 +1163,7 @@ class HaCallNotePanel extends HTMLElement {
           this._detail.segments = null;
           this._openDetail(rec.id, null, undefined, "");
         }
-        this._run();
+        this._refreshKeep();
       }
     } catch (err) {
       const row = this._$("impRow");
@@ -1042,12 +1177,13 @@ class HaCallNotePanel extends HTMLElement {
     try {
       await this._ws({ type: `${DOMAIN}/set_rule`, who, rule });
     } catch (err) {
-      this._$("note").textContent = `규칙을 저장하지 못했어요: ${err.message || err}`;
-      return;
+      this._toast(`규칙을 저장하지 못했어요: ${err.message || err}`, true);
+      return false;
     }
     this._refreshStats();
     if (this._who === who) this._loadPerson();
-    this._run();
+    this._refreshKeep();
+    return true;
   }
 
   async _loadPerson() {
@@ -1119,15 +1255,22 @@ class HaCallNotePanel extends HTMLElement {
   }
 
   _renderPeople() {
-    const people = this._people || [];
-    this._$("note").textContent = people.length ? `상대 ${people.length.toLocaleString()}명` : "";
-    if (!people.length) {
+    const all = this._people || [];
+    const q = squash(this._query).toLowerCase();
+    // The search box narrows the people list by name.
+    const people = all.map((p, i) => ({ p, i })).filter(({ p }) => !q || squash(p.who).toLowerCase().includes(q));
+    this._$("note").textContent = all.length ? `상대 ${people.length.toLocaleString()}명${q ? ` / 전체 ${all.length.toLocaleString()}명` : ""}` : "";
+    if (!all.length) {
       this._$("list").innerHTML = `<div class="empty">파일 이름에서 상대를 알 수 있는 녹음이 아직 없어요.</div>`;
+      return;
+    }
+    if (!people.length) {
+      this._$("list").innerHTML = `<div class="empty">“${esc(this._query)}”이(가) 들어간 상대가 없어요.</div>`;
       return;
     }
     const rows = people
       .map(
-        (p, i) => `<button class="rec" data-person="${i}">
+        ({ p, i }) => `<button class="rec" data-person="${i}">
           <div class="top"><span class="name">${esc(p.who)}</span>${p.rule ? `<span class="badge">${RULE_LABEL[p.rule] || ""}</span>` : ""}<span class="badge">${p.count.toLocaleString()}번</span></div>
           <div class="meta">최근 ${fmtDate(p.last_at)}${p.total_s ? ` · 모두 ${fmtDuration(p.total_s)}` : ""}</div>
         </button>`,
@@ -1277,9 +1420,14 @@ class HaCallNotePanel extends HTMLElement {
     if (this._hits) this._search();
     if (this._detail?.segments) {
       const d = this._detail;
-      const time = this._$("audio")?.currentTime || 0;
-      this._detail = null;
-      this._openDetail(d.rec.id, time > 0 ? time + LEAD_IN : null, d.focusIdx, d.keyword);
+      this._ws({ type: `${DOMAIN}/transcript`, recording_id: d.rec.id })
+        .then((data) => {
+          if (this._detail !== d) return;
+          d.segments = data.segments.filter((s) => s.text || s.text_fixed || s.failed);
+          this._renderLines();
+          this._onTime(this._$("audio")?.currentTime || 0);
+        })
+        .catch(() => {});
     }
   }
 
@@ -1291,7 +1439,8 @@ class HaCallNotePanel extends HTMLElement {
     const starred = !rec.starred;
     try {
       await this._ws({ type: `${DOMAIN}/set_mark`, recording_id: rec.id, starred });
-    } catch (_err) {
+    } catch (err) {
+      this._toast(`별표를 바꾸지 못했어요: ${err.message || err}`, true);
       return;
     }
     rec.starred = starred ? 1 : null;
@@ -1305,16 +1454,27 @@ class HaCallNotePanel extends HTMLElement {
     if (!this._people) this._renderList();
   }
 
-  async _saveMemo(text) {
-    const rec = this._detail?.rec;
-    if (!rec || (rec.note || "") === text.trim()) return;
+  async _saveMemo(text, rec = this._detail?.rec) {
+    if (!rec || rec.note === undefined || (rec.note || "") === text.trim()) return;
+    if (this._memoBusy === `${rec.id}:${text}`) return; // the same text is already on its way
+    this._memoBusy = `${rec.id}:${text}`;
     try {
       await this._ws({ type: `${DOMAIN}/set_mark`, recording_id: rec.id, note: text });
       rec.note = text.trim() || null;
       for (const r of this._recordings) if (r.id === rec.id) r.note = rec.note;
-    } catch (_err) {
-      /* the text stays in the box; leaving it again retries */
+      this._toast("메모를 저장했어요");
+    } catch (err) {
+      this._toast(`메모를 저장하지 못했어요: ${err.message || err}`, true);
+    } finally {
+      this._memoBusy = null;
     }
+  }
+
+  // A memo that was typed but not left yet (a tap on a button does not always
+  // take the focus away on a phone) is saved before the recording is closed.
+  _flushMemo() {
+    const memo = this._$("memo");
+    if (memo && this._detail?.rec) this._saveMemo(memo.value, this._detail.rec);
   }
 
   _submit() {
@@ -1324,6 +1484,7 @@ class HaCallNotePanel extends HTMLElement {
   }
 
   _run() {
+    this._syncMoreChip();
     if (this._people) this._loadPeople();
     else if (this._mode === "text" && squash(this._query)) this._search();
     else if (this._mode === "mean" && squash(this._query)) this._searchMeaning();
@@ -1368,6 +1529,31 @@ class HaCallNotePanel extends HTMLElement {
     }
   }
 
+  // One recording changed (put away, deleted, rule): read the list again but
+  // stay where the owner was, instead of jumping back to the first page.
+  async _refreshKeep() {
+    if (this._people || this._hits || (this._mode !== "name" && squash(this._query))) {
+      this._run();
+      return;
+    }
+    const token = ++this._loadToken;
+    const listEl = this._$("list");
+    const top = listEl.scrollTop;
+    try {
+      const limit = Math.min(500, Math.max(PAGE, this._recordings.length));
+      const msg = { type: `${DOMAIN}/list`, limit, offset: 0, ...this._filters() };
+      if (this._mode === "name" && this._query) msg.name = this._query;
+      const res = await this._ws(msg);
+      if (token !== this._loadToken) return;
+      this._recordings = res.recordings;
+      this._hasMore = res.recordings.length === limit;
+      this._renderList();
+      listEl.scrollTop = top;
+    } catch (_err) {
+      this._run();
+    }
+  }
+
   async _search() {
     const token = ++this._loadToken;
     this._$("list").innerHTML = `<div class="empty">검색 중…</div>`;
@@ -1397,7 +1583,7 @@ class HaCallNotePanel extends HTMLElement {
     const listEl = this._$("list");
     const note = this._$("note");
     const selId = this._detail?.rec.id;
-    const filtered = this._kind || this._from || this._to || this._who || this._starred;
+    const filtered = Object.keys(this._filters()).length > 0;
 
     if (this._hits) {
       const groups = new Map();
@@ -1444,7 +1630,7 @@ class HaCallNotePanel extends HTMLElement {
       listEl.innerHTML = meaning
         ? `<div class="empty">그 얘기를 한 녹음을 찾지 못했어요.<br>‘~한 통화’ 같은 말은 빼고, 무슨 얘기였는지만 짧게 적어 보세요.<br>예: ${MEAN_EXAMPLES}<br>이름·번호·정확한 낱말은 ‘내용’이나 ‘이름’으로 찾는 편이 정확해요.<br>아직 변환되지 않은 녹음은 찾지 못해요.${filtered ? "<br>종류·날짜·상대·별표 조건도 확인해 보세요." : ""}</div>`
         : this._query || filtered
-          ? `<div class="empty">조건에 맞는 녹음이 없어요.</div>`
+          ? `<div class="empty">${this._archived && !this._query && Object.keys(this._filters()).length === 1 ? "정리함이 비어 있어요." : "조건에 맞는 녹음이 없어요.<br>위의 종류·중요도·날짜·상대 조건을 확인해 보세요."}</div>`
           : `<div class="empty">아직 등록된 녹음이 없어요.<br>녹음 폴더에 파일이 들어오면 자동으로 나타나요.</div>`;
       return;
     }
@@ -1481,8 +1667,10 @@ class HaCallNotePanel extends HTMLElement {
   async _openDetail(recId, start, focusIdx, keyword) {
     const detailEl = this._$("detail");
     const same = this._detail && this._detail.rec.id === recId && this._detail.segments;
-    if (same && start !== null) {
+    if (same) {
       // Same recording already open: just jump, keep the player running.
+      if (start === null) return;
+      if (!(await this._settleEditor())) return;
       this._detail.focusIdx = focusIdx;
       this._detail.keyword = keyword;
       this._renderLines();
@@ -1490,11 +1678,20 @@ class HaCallNotePanel extends HTMLElement {
       this._scrollTo(focusIdx);
       return;
     }
+    if (!(await this._settleEditor())) return;
+    this._flushMemo();
     const token = ++this._detailToken;
-    detailEl.innerHTML = `<div class="card"><div class="placeholder">대본을 불러오는 중…</div></div>`;
+    const shell = (text, cls = "") => `<div class="card"><div class="dhead"><button class="icon" data-back title="목록으로"><ha-icon icon="mdi:arrow-left"></ha-icon></button></div><div class="placeholder${cls}">${text}</div></div>`;
+    detailEl.innerHTML = shell("대본을 불러오는 중…");
     this._detail = { rec: { id: recId }, segments: null, keyword, focusIdx };
+    this._prefs.raw = false; // "원문 보기" is for the recording it was switched on for
+    this._userScrollAt = 0;
+    // Phone: one history step, so that the system back button returns to the list.
+    if (this._$("body").classList.contains("narrow") && !history.state?.cnDetail) {
+      history.pushState({ cnDetail: 1 }, "");
+    }
     this._applyLayout();
-    this._renderList();
+    this._markSel();
     try {
       const [data, signed] = await Promise.all([
         this._ws({ type: `${DOMAIN}/transcript`, recording_id: recId }),
@@ -1504,19 +1701,56 @@ class HaCallNotePanel extends HTMLElement {
       const segments = data.segments.filter((s) => s.text || s.text_fixed || s.failed);
       this._detail = { rec: data.recording, segments, keyword, focusIdx };
       this._renderDetail(signed.path, start);
-      this._renderList();
+      this._markSel();
     } catch (err) {
-      if (token === this._detailToken) detailEl.innerHTML = `<div class="card"><div class="placeholder err">녹음을 열지 못했어요: ${esc(err.message || err)}</div></div>`;
+      if (token === this._detailToken) detailEl.innerHTML = shell(`녹음을 열지 못했어요: ${esc(err.message || err)}`, " err");
     }
   }
 
-  _closeDetail() {
+  // The back arrow: on a phone it takes the history step that opening the recording added.
+  _goBack() {
+    this._closeDetail();
+  }
+
+  _closeDetail(fromHistory = false) {
+    // Closed some other way (deleted, Esc): take back the history step that opening it added.
+    if (!fromHistory && history.state?.cnDetail) {
+      history.back();
+      return;
+    }
+    this._flushMemo();
     const audio = this._$("audio");
     if (audio) audio.pause();
     this._detail = null;
     this._$("detail").innerHTML = this._placeholder();
     this._applyLayout();
-    this._renderList();
+    this._markSel();
+  }
+
+  // Move the "open" mark in the list without drawing the whole list again.
+  _markSel() {
+    const list = this._$("list");
+    list.querySelectorAll(".sel").forEach((el) => el.classList.remove("sel"));
+    const id = this._detail?.rec.id;
+    if (id == null) return;
+    list.querySelectorAll(`.rec[data-rec="${id}"]`).forEach((el) => el.classList.add("sel"));
+  }
+
+  // A line that is being fixed: what was typed, when it differs from what is stored.
+  _dirtyEditor() {
+    const line = this.shadowRoot.querySelector("#lines .line.editing");
+    const seg = line && this._detail?.segments?.find((s) => s.idx === Number(line.dataset.idx));
+    if (!seg) return null;
+    const value = line.querySelector("textarea").value;
+    return value.trim() !== (seg.text_fixed || seg.text || "").trim() ? { idx: seg.idx, value } : null;
+  }
+
+  // Before the lines are drawn again: save a line that is being fixed, so the typing is not lost.
+  // False when it could not be saved (the editor stays open and says why).
+  async _settleEditor() {
+    const dirty = this._dirtyEditor();
+    if (!dirty) return true;
+    return this._saveLine(dirty.idx, dirty.value, false, true);
   }
 
   _lineText(seg) {
@@ -1548,7 +1782,7 @@ class HaCallNotePanel extends HTMLElement {
       : "";
     detailEl.innerHTML = `<div class="card">
         <div class="dhead">
-          <button class="icon" id="back" title="목록으로"><ha-icon icon="mdi:arrow-left"></ha-icon></button>
+          <button class="icon" id="back" data-back title="목록으로"><ha-icon icon="mdi:arrow-left"></ha-icon></button>
           <div class="t"><h2>${esc(who(rec))}</h2>
             ${rec.title ? `<div class="title">${esc(rec.title)}</div>` : ""}
             <div class="meta">${esc(KIND_LABEL[rec.kind] || "")} · ${fmtDate(rec.started_at)}${rec.duration ? ` · ${fmtDuration(rec.duration)}` : ""} ${refined}</div>
@@ -1561,7 +1795,10 @@ class HaCallNotePanel extends HTMLElement {
         ${unfinished}
         ${waiting}
         ${noAudio}
-        <div class="improw" id="impRow"></div>
+        <details class="manage" id="manage"${this._$("body").classList.contains("narrow") ? "" : " open"}>
+          <summary id="manageSum"></summary>
+          <div class="improw" id="impRow"></div>
+        </details>
         <div class="rep" id="repRow" hidden><input id="repFind" placeholder="찾을 말" maxlength="100"><span>→</span><input id="repTo" placeholder="바꿀 말" maxlength="100">
           <button class="chip" id="repGo">이 녹음에서 모두 바꾸기</button><div class="gl-msg" id="repMsg">보이는 대본에서 찾아 직접 고친 것으로 저장해요. 원문은 남아요.</div></div>
         ${rec.summary ? `<div class="sum"><div class="label">요약</div>${esc(rec.summary).replace(/\n/g, "<br>")}</div>` : ""}
@@ -1608,7 +1845,6 @@ class HaCallNotePanel extends HTMLElement {
     }
     audio.src = audioUrl;
 
-    detailEl.querySelector("#back").addEventListener("click", () => this._closeDetail());
     detailEl.querySelector("#starBtn").addEventListener("click", () => this._toggleStar());
     detailEl.querySelector("#copyBtn").addEventListener("click", (ev) => this._copyExport(ev.currentTarget));
     detailEl.querySelector("#dlBtn").addEventListener("click", () => this._downloadExport());
@@ -1633,9 +1869,9 @@ class HaCallNotePanel extends HTMLElement {
       }
       if (b.dataset.find) this._jumpMatch(Number(b.dataset.find));
     });
-    detailEl.querySelector("#raw")?.addEventListener("change", (ev) => {
+    detailEl.querySelector("#raw")?.addEventListener("change", async (ev) => {
+      await this._settleEditor();
       this._prefs.raw = ev.target.checked;
-      this._savePrefs();
       this._renderLines();
       this._onTime(audio.currentTime);
     });
@@ -1644,7 +1880,8 @@ class HaCallNotePanel extends HTMLElement {
     linesEl.addEventListener("click", (ev) => {
       const pencil = ev.target.closest("[data-edit]");
       if (pencil) {
-        this._editLine(Number(pencil.dataset.edit));
+        // Another line was being fixed: keep what was typed there.
+        this._settleEditor().then((ok) => ok && this._editLine(Number(pencil.dataset.edit)));
         return;
       }
       const line = ev.target.closest(".line");
@@ -1673,6 +1910,7 @@ class HaCallNotePanel extends HTMLElement {
       if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) this._saveLine(Number(line.dataset.idx), ev.target.value);
     });
     this._renderLines();
+    this._labelButtons(detailEl);
     this._fitDetail();
     if (this._detail.focusIdx !== null && this._detail.focusIdx !== undefined) this._scrollTo(this._detail.focusIdx);
   }
@@ -1695,7 +1933,7 @@ class HaCallNotePanel extends HTMLElement {
           const tip = fixed ? ` title="${byUser ? "직접 고친 줄 · " : ""}원문: ${esc(s.text)}"` : "";
           const pencil = this._prefs.raw
             ? ""
-            : `<button class="icon ed" data-edit="${s.idx}" title="이 줄 직접 고치기"><ha-icon icon="mdi:pencil-outline"></ha-icon></button>`;
+            : `<button class="icon ed" data-edit="${s.idx}" title="이 줄 직접 고치기" aria-label="이 줄 직접 고치기"><ha-icon icon="mdi:pencil-outline"></ha-icon></button>`;
           const body = failedOnly
             ? `<span class="txt">${s.failed >= MAX_TRIES ? "이 부분은 알아듣지 못했어요" : "이 부분은 알아듣지 못해서 다시 시도할 예정이에요"}</span>`
             : `<span class="txt">${speakerHtml(text, keyword)}</span>`;
@@ -1725,10 +1963,24 @@ class HaCallNotePanel extends HTMLElement {
     const to = this._$("repTo").value.trim();
     const msg = this._$("repMsg");
     if (!d || !find) return;
+    await this._settleEditor();
+    // Asked once: every matching line is stored as fixed by hand, and there is no single undo.
+    const ask = `${find}\u0000${to}`;
+    if (this._repAsk !== ask) {
+      const count = d.segments.filter((s) => s.text_fixed !== "" && (s.text_fixed ?? s.text ?? "").includes(find)).length;
+      if (!count) {
+        msg.textContent = "그 말이 나온 줄이 없어요.";
+        return;
+      }
+      this._repAsk = ask;
+      msg.textContent = `${count.toLocaleString()}줄에서 “${find}”을(를) ${to ? `“${to}”(으)로 바꿔요` : "지워요"}. 맞으면 한 번 더 눌러 주세요.`;
+      return;
+    }
+    this._repAsk = null;
     try {
       const res = await this._ws({ type: `${DOMAIN}/replace_in_recording`, recording_id: d.rec.id, find, replace: to });
       const data = await this._ws({ type: `${DOMAIN}/transcript`, recording_id: d.rec.id });
-      d.segments = data.segments;
+      d.segments = data.segments.filter((s) => s.text || s.text_fixed || s.failed);
       this._renderLines();
       this._onTime(this._$("audio")?.currentTime || 0);
       msg.textContent = res.changed_lines ? `${res.changed_lines.toLocaleString()}줄을 바꿨어요.` : "그 말이 나온 줄이 없어요.";
@@ -1774,12 +2026,9 @@ class HaCallNotePanel extends HTMLElement {
       }
       box.remove();
     }
-    button.title = ok ? "복사했어요" : "복사하지 못했어요. 파일로 받아 주세요.";
+    this._toast(ok ? "요약과 대본을 복사했어요" : "복사하지 못했어요. 옆의 받기 버튼으로 파일로 받아 주세요.", !ok);
     button.classList.toggle("on", ok);
-    setTimeout(() => {
-      button.classList.remove("on");
-      button.title = "요약과 대본을 글로 복사";
-    }, 2000);
+    setTimeout(() => button.classList.remove("on"), 2000);
   }
 
   _downloadExport() {
@@ -1801,7 +2050,7 @@ class HaCallNotePanel extends HTMLElement {
     const seg = this._detail?.segments.find((s) => s.idx === idx);
     const line = this.shadowRoot.querySelector(`#lines .line[data-idx="${idx}"]`);
     if (!seg || !line) return;
-    this.shadowRoot.querySelectorAll("#lines .line.editing").forEach(() => this._renderLines());
+    if (this.shadowRoot.querySelector("#lines .line.editing")) this._renderLines();
     const target = this.shadowRoot.querySelector(`#lines .line[data-idx="${idx}"]`);
     const shown = seg.text_fixed || seg.text || "";
     target.className = "line editing";
@@ -1840,29 +2089,34 @@ class HaCallNotePanel extends HTMLElement {
     if (audio && audio.currentTime >= seg.end_s) audio.currentTime = start;
   }
 
-  async _saveLine(idx, text, next = false) {
+  // True when the line was stored. quiet: the caller draws the lines itself.
+  async _saveLine(idx, text, next = false, quiet = false) {
     const d = this._detail;
     const seg = d?.segments.find((s) => s.idx === idx);
-    if (!seg) return;
+    if (!seg) return false;
     try {
       const msg = { type: `${DOMAIN}/edit_segment`, recording_id: d.rec.id, idx };
       if (text !== null) msg.text = text;
       const res = await this._ws(msg);
       seg.text_fixed = res.text_fixed;
       seg.fixed_by = res.fixed_by;
+      if (quiet) return true;
       this._renderLines();
       if (next) {
         const following = d.segments.find((s) => s.idx > idx && s.text_fixed !== "");
         if (following) {
           this._editLine(following.idx);
           this._seek(following.start_s - LEAD_IN, true);
-          return;
+          return true;
         }
       }
       this._onTime(this._$("audio")?.currentTime || 0);
+      return true;
     } catch (err) {
       const m = this._$("edMsg");
       if (m) m.textContent = `저장하지 못했어요: ${err.message || err}`;
+      this._toast(`줄을 저장하지 못했어요: ${err.message || err}`, true);
+      return false;
     }
   }
 
@@ -1927,7 +2181,10 @@ class HaCallNotePanel extends HTMLElement {
     const line = linesEl.querySelector(`.line[data-idx="${idx}"]`);
     if (!line) return;
     line.classList.add("now");
-    if (this._$("follow")?.checked) {
+    // Not while the owner is typing, and not for a few seconds after they scrolled
+    // themselves: following must not drag them away from what they are reading.
+    const typing = ["TEXTAREA", "INPUT"].includes(this.shadowRoot.activeElement?.tagName);
+    if (this._$("follow")?.checked && !typing && Date.now() - (this._userScrollAt || 0) > FOLLOW_PAUSE_MS) {
       let { top, bottom } = linesEl.getBoundingClientRect();
       if (linesEl.scrollHeight <= linesEl.clientHeight + 1) {
         // Phone layout: the page scrolls, not the transcript box, and the player covers the top.

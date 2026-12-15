@@ -323,6 +323,7 @@ def test_old_database_gets_new_columns(tmp_path):
     conn = sqlite3.connect(path)
     for table, cols in db_mod._ADDED_COLUMNS.items():
         conn.execute("DROP TRIGGER IF EXISTS trg_archived_at")
+        conn.execute("DROP INDEX IF EXISTS idx_segments_failed")
         for col in cols:
             conn.execute(f"ALTER TABLE {table} DROP COLUMN {col}")
     conn.commit()
@@ -381,6 +382,7 @@ def test_upgrade_marks_old_empty_lines_for_one_retry(tmp_path):
     import sqlite3
 
     conn = sqlite3.connect(path)
+    conn.execute("DROP INDEX IF EXISTS idx_segments_failed")
     conn.execute("ALTER TABLE segments DROP COLUMN failed")
     conn.commit()
     conn.close()

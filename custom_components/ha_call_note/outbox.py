@@ -30,7 +30,10 @@ def notify_targets(value: Any) -> list[str]:
 
 
 def bad_notify_targets(value: Any) -> bool:
-    return any(not name.startswith("notify.") or len(name) <= 7 for name in notify_targets(value))
+    return any(
+        not name.startswith("notify.") or len(name) <= 7 or name.split(".", 1)[1] in _NOT_TARGETS
+        for name in notify_targets(value)
+    )
 
 
 def push_hours(value: Any) -> int:

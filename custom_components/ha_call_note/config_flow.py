@@ -187,9 +187,12 @@ def _normalize(user_input: dict[str, Any]) -> dict[str, Any]:
         CONF_SCAN_INTERVAL, CONF_ACTIVE_START, CONF_ACTIVE_END, CONF_NOTIFY_MIN, CONF_PURGE_DAYS, CONF_PUSH_HOURS,
     ):
         data[key] = int(data[key])
-    for key in (CONF_EMBED_URL, CONF_EMBED_MODEL, CONF_RERANK_URL):
-        if key in data:
-            data[key] = str(data[key]).strip()
+    # A field that was emptied is stored as empty: left out, the value from the
+    # first setup would come back and the owner could never switch it off.
+    for key in (CONF_EMBED_URL, CONF_RERANK_URL, CONF_FALLBACK_STT, CONF_TODO_ENTITY, CONF_CALENDAR_ENTITY):
+        data[key] = str(data.get(key) or "").strip()
+    if CONF_EMBED_MODEL in data:
+        data[CONF_EMBED_MODEL] = str(data[CONF_EMBED_MODEL]).strip()
     data[CONF_NOTIFY] = notify_targets(data.get(CONF_NOTIFY))
     return data
 

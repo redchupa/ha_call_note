@@ -314,15 +314,7 @@ async def ws_set_refined(hass: HomeAssistant, connection: websocket_api.ActiveCo
     if count is None or before is None:
         connection.send_error(msg["id"], "not_found", "Unknown recording")
         return
-    added = 0
-    # Only the first time, so refining again adds no duplicates; and only for a
-    # recent recording, so working through years of old calls does not fill the list.
-    recent = await hass.async_add_executor_job(
-        db.recent, msg["recording_id"], push_hours(_conf(hass).get(CONF_PUSH_HOURS))
-    )
-    if not before["todos"] and recent:
-        after = await hass.async_add_executor_job(db.get_recording, msg["recording_id"])
-        added = await _add_todos(hass, after["todos"] if after else [])
+    added = await _add_todos(hass, db, msg["recording_id"])
     events = await _add_events(hass, db, msg["recording_id"])
     notified = await _announce(hass, db, msg["recording_id"])
     async_dispatcher_send(hass, SIGNAL_UPDATED)
@@ -351,7 +343,7 @@ async def _add_events(hass: HomeAssistant, db: Any, rec_id: int) -> int:
     rec = await hass.async_add_executor_job(db.get_recording, rec_id)
     note = f"통화 노트 · {(rec or {}).get('who') or '녹음'} · {str((rec or {}).get('started_at') or '')[:10]}"
     added = 0
-    for event in events:
+    for at, event in enumerate(events):
         data: dict[str, Any] = {"entity_id": entity_id, "summary": event["title"], "description": note}
         start, end = event["start"], event.get("end")
         try:
@@ -370,6 +362,8 @@ async def _add_events(hass: HomeAssistant, db: Any, rec_id: int) -> int:
             added += 1
         except Exception as err:  # a broken calendar must not lose the refine result
             _LOGGER.warning("Could not add an event to %s: %s", entity_id, type(err).__name__)
+            # This one and the rest were not delivered: they go out with the next push.
+            await hass.async_add_executor_job(db.unclaim_events, rec_id, events[at:])
             break
     return added
 
@@ -395,6 +389,8 @@ async def _announce(hass: HomeAssistant, db: Any, rec_id: int) -> bool:
             sent = True
         except Exception as err:  # one phone that is away must not stop the others
             _LOGGER.warning("Could not send the notification to %s: %s", target, type(err).__name__)
+    if not sent:  # nobody was told: the next push tries again
+        await hass.async_add_executor_job(db.unclaim_notice, rec_id)
     return sent
 
 
@@ -479,7 +475,9 @@ def ws_set_settings(hass: HomeAssistant, connection: websocket_api.ActiveConnect
         if key not in msg:
             continue
         value = msg[key].strip()
-        if value and (not value.startswith(f"{domain}.") or hass.states.get(value) is None):
+        # What is already stored may stay even when that entity is away right now.
+        known = value == (options.get(conf_key) or entry.data.get(conf_key))
+        if value and not known and (not value.startswith(f"{domain}.") or hass.states.get(value) is None):
             connection.send_error(msg["id"], "invalid_format", f"Unknown {domain} entity")
             return
         options[conf_key] = value
@@ -496,14 +494,19 @@ def ws_set_settings(hass: HomeAssistant, connection: websocket_api.ActiveConnect
     connection.send_result(msg["id"], _settings(hass))
 
 
-async def _add_todos(hass: HomeAssistant, todos: list[str]) -> int:
-    """Put things to do on the to-do list chosen in the options, when one is chosen."""
-    entries = hass.config_entries.async_loaded_entries(DOMAIN)
-    entity_id = {**entries[0].data, **entries[0].options}.get(CONF_TODO_ENTITY) if entries else None
-    if not entity_id or not todos:
+async def _add_todos(hass: HomeAssistant, db: Any, rec_id: int) -> int:
+    """Put things to do on the to-do list chosen in the options, when one is chosen.
+    Each one only once, and only for a recent recording, so working through years
+    of old calls does not fill the list."""
+    conf = _conf(hass)
+    entity_id = conf.get(CONF_TODO_ENTITY)
+    if not entity_id:
         return 0
+    todos = await hass.async_add_executor_job(
+        db.claim_todos, rec_id, push_hours(conf.get(CONF_PUSH_HOURS))
+    )
     added = 0
-    for item in todos:
+    for at, item in enumerate(todos):
         try:
             await hass.services.async_call(
                 "todo", "add_item", {"entity_id": entity_id, "item": item}, blocking=True
@@ -511,6 +514,8 @@ async def _add_todos(hass: HomeAssistant, todos: list[str]) -> int:
             added += 1
         except Exception as err:  # a broken to-do list must not lose the refine result
             _LOGGER.warning("Could not add an item to %s: %s", entity_id, type(err).__name__)
+            # This one and the rest were not delivered: they go out with the next push.
+            await hass.async_add_executor_job(db.unclaim_todos, rec_id, todos[at:])
             break
     return added
 

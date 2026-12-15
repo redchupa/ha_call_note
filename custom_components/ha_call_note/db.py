@@ -97,7 +97,11 @@ _ADDED_COLUMNS = {
         "speakers": "INTEGER",  # 1 when the transcript says who spoke ([me] / [them] lines)
         "archived_at": "TEXT",  # when it was put away (set by a trigger)
         "events": "TEXT",  # JSON list of dated appointments found by the refine step
-        "events_sent": "INTEGER",  # 1 once they were offered to the calendar
+        "events_sent": "INTEGER",  # before v0.14.0: 1 once they were offered to the calendar
+        # JSON {"todos": [...], "events": [...]}: what was already handed to the to-do
+        # list and the calendar. Kept when the recording is refined or transcribed
+        # again, so nothing is sent twice.
+        "sent": "TEXT",
         "notified_at": "TEXT",  # the owner was told about this important recording
         "embedded_at": "TEXT",  # meaning-search vectors were made then ...
         "embedded_model": "TEXT",  # ... with this model
@@ -316,10 +320,16 @@ def tidy_engine_text(text: str) -> str:
     return speaker_lines(_REPEAT.sub(r"\1", text)[:MAX_SEGMENT_CHARS].strip())
 
 
+def _event_key(event: dict[str, str]) -> str:
+    return f"{event.get('start', '')}|{event.get('title', '')}"
+
+
 def clean_events(events: list[dict[str, Any]] | None) -> list[dict[str, str]]:
     """Keep appointments that have a title and a real date or date-time."""
     out: list[dict[str, str]] = []
     for event in events or []:
+        if not isinstance(event, dict):
+            continue
         title = " ".join(str(event.get("title") or "").split())[:MAX_TITLE]
         item = {"title": title}
         for key in ("start", "end"):
@@ -453,6 +463,10 @@ class NoteDB:
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.executescript(_SCHEMA)
         self._migrate()
+        # After the columns exist. Counting failed pieces no longer reads every line.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_segments_failed ON segments(recording_id, idx) WHERE failed > 0"
+        )
         self._conn.commit()
         self._glossary: list[tuple[str, str]] = []
         self._load_glossary()
@@ -490,6 +504,21 @@ class NoteDB:
                             "SELECT id FROM recordings WHERE kind = 'call' AND speakers = 1"
                         ).fetchall():
                             self._guess_direction(row["id"])
+                    if (table, name) == ("recordings", "sent"):
+                        # Everything a recording has today counts as sent already.
+                        for row in self._conn.execute(
+                            "SELECT id, todos, events, events_sent FROM recordings"
+                            " WHERE todos IS NOT NULL OR events_sent = 1"
+                        ).fetchall():
+                            sent = {
+                                "todos": json.loads(row["todos"]) if row["todos"] else [],
+                                "events": [_event_key(e) for e in json.loads(row["events"] or "[]")]
+                                if row["events_sent"] == 1 else [],
+                            }
+                            self._conn.execute(
+                                "UPDATE recordings SET sent = ? WHERE id = ?",
+                                (json.dumps(sent, ensure_ascii=False), row["id"]),
+                            )
                     if (table, name) == ("recordings", "archived_at"):
                         # The count-down for emptying the put-away box starts now.
                         self._conn.execute(
@@ -677,6 +706,13 @@ class NoteDB:
         failed = text is None
         text = "" if text is None else tidy_engine_text(text)
         with self._lock:
+            # The audio was deleted while this piece was at the STT engine: a
+            # transcript the owner threw away must not come back.
+            gone = self._conn.execute(
+                "SELECT 1 FROM recordings WHERE id = ? AND audio_deleted_at IS NOT NULL", (rec_id,)
+            ).fetchone()
+            if gone:
+                return
             fixed = self._gloss(text) if text else None
             self._conn.execute(
                 "INSERT INTO segments"
@@ -792,6 +828,7 @@ class NoteDB:
         cur = self._conn.execute(
             "UPDATE recordings SET importance = 1, importance_by = 'auto', importance_parts = NULL,"
             " category = CASE WHEN category_by = 'user' THEN category ELSE 'empty' END,"
+            " subcategory = CASE WHEN category_by = 'user' THEN subcategory ELSE NULL END,"
             " refined_at = COALESCE(refined_at, ?),"
             " archived = CASE WHEN starred = 1 OR archived = 0 THEN archived ELSE 1 END"
             " WHERE id = ? AND importance_by IS NOT 'user'",
@@ -913,7 +950,7 @@ class NoteDB:
             # 'Nothing was said' was judged from the old text: judge again.
             self._conn.execute(
                 "UPDATE recordings SET importance = NULL, importance_by = NULL, category = NULL,"
-                " archived = CASE WHEN archived = 1 THEN NULL ELSE archived END"
+                " subcategory = NULL, archived = CASE WHEN archived = 1 THEN NULL ELSE archived END"
                 " WHERE id = ? AND importance_by = 'auto'",
                 (rec_id,),
             )
@@ -921,8 +958,14 @@ class NoteDB:
             self._conn.commit()
 
     def reset(self, rec_id: int) -> bool:
-        """Throw away the transcript and queue the recording again."""
+        """Throw away the transcript and queue the recording again. Not when the
+        audio file was deleted: nothing could be transcribed and the text would be lost."""
         with self._lock:
+            keep = self._conn.execute(
+                "SELECT 1 FROM recordings WHERE id = ? AND audio_deleted_at IS NOT NULL", (rec_id,)
+            ).fetchone()
+            if keep:
+                return False
             self._conn.execute("DELETE FROM segments WHERE recording_id = ?", (rec_id,))
             cur = self._conn.execute(
                 "UPDATE recordings SET status = ?, progress = 0, plan = NULL,"
@@ -1484,11 +1527,11 @@ class NoteDB:
                 )
             summary = (summary or "").strip()[:MAX_SUMMARY] or None
             items = [" ".join(t.split())[:MAX_TODO] for t in (todos or [])]
-            items = [t for t in items if t][:MAX_TODOS]
+            items = list(dict.fromkeys(t for t in items if t))[:MAX_TODOS]
             dated = clean_events(events)
             self._conn.execute(
                 "UPDATE recordings SET title = ?, refined_at = ?, refine_passes = ?,"
-                " summary = ?, todos = ?, events = ?, events_sent = NULL WHERE id = ?",
+                " summary = ?, todos = ?, events = ? WHERE id = ?",
                 (
                     title or None,
                     datetime.now().isoformat(timespec="seconds"),
@@ -1555,23 +1598,70 @@ class NoteDB:
 
     # ---- calendar, notification, emptying the put-away box ------------------
 
-    def claim_events(self, rec_id: int, recent_hours: int = 24) -> list[dict[str, str]]:
-        """The appointments of a recording, once: they are marked as offered.
-        Only for a recent recording, and only dates that are not over yet, so
-        refining years of old calls does not fill the calendar."""
-        today = date.today().isoformat()
+    def _claim(self, rec_id: int, column: str, recent_hours: int, key: Any) -> list[Any]:
+        """Items of a recent recording that were not handed out before. They are
+        remembered as handed out, also across refining or transcribing again."""
         since = (datetime.now() - timedelta(hours=recent_hours)).isoformat(timespec="seconds")
         with self._lock:
             row = self._conn.execute(
-                "SELECT events FROM recordings WHERE id = ? AND events IS NOT NULL"
-                " AND events_sent IS NOT 1 AND started_at >= ?",
+                f"SELECT {column} AS items, sent FROM recordings"
+                f" WHERE id = ? AND {column} IS NOT NULL AND started_at >= ?",
                 (rec_id, since),
             ).fetchone()
             if row is None:
                 return []
-            self._conn.execute("UPDATE recordings SET events_sent = 1 WHERE id = ?", (rec_id,))
+            sent = json.loads(row["sent"]) if row["sent"] else {}
+            known = list(sent.get(column) or [])
+            fresh = [item for item in json.loads(row["items"]) if key(item) not in known]
+            if not fresh:
+                return []
+            sent[column] = (known + [key(item) for item in fresh])[-200:]
+            self._conn.execute(
+                "UPDATE recordings SET sent = ? WHERE id = ?",
+                (json.dumps(sent, ensure_ascii=False), rec_id),
+            )
             self._conn.commit()
-        return [e for e in json.loads(row["events"]) if e.get("end", e["start"])[:10] >= today]
+        return fresh
+
+    def unclaim(self, rec_id: int, column: str, keys: list[Any]) -> None:
+        """These could not be delivered after all: hand them out again next time."""
+        if not keys:
+            return
+        with self._lock:
+            row = self._conn.execute("SELECT sent FROM recordings WHERE id = ?", (rec_id,)).fetchone()
+            if row is None or not row["sent"]:
+                return
+            sent = json.loads(row["sent"])
+            sent[column] = [k for k in sent.get(column) or [] if k not in keys]
+            self._conn.execute(
+                "UPDATE recordings SET sent = ? WHERE id = ?",
+                (json.dumps(sent, ensure_ascii=False), rec_id),
+            )
+            self._conn.commit()
+
+    def unclaim_todos(self, rec_id: int, todos: list[str]) -> None:
+        self.unclaim(rec_id, "todos", list(todos))
+
+    def unclaim_events(self, rec_id: int, events: list[dict[str, str]]) -> None:
+        self.unclaim(rec_id, "events", [_event_key(e) for e in events])
+
+    def unclaim_notice(self, rec_id: int) -> None:
+        """No target could be reached: the notice may be tried again."""
+        with self._lock:
+            self._conn.execute("UPDATE recordings SET notified_at = NULL WHERE id = ?", (rec_id,))
+            self._conn.commit()
+
+    def claim_todos(self, rec_id: int, recent_hours: int = 24) -> list[str]:
+        """The to-dos of a recent recording that were not put on the list yet."""
+        return self._claim(rec_id, "todos", recent_hours, lambda item: item)
+
+    def claim_events(self, rec_id: int, recent_hours: int = 24) -> list[dict[str, str]]:
+        """The appointments of a recent recording that were not offered to the
+        calendar yet. Dates that are over are left out, so refining old calls
+        does not fill the calendar."""
+        today = date.today().isoformat()
+        fresh = self._claim(rec_id, "events", recent_hours, _event_key)
+        return [e for e in fresh if e.get("end", e["start"])[:10] >= today]
 
     def claim_notice(self, rec_id: int, min_importance: int, recent_hours: int = 24) -> dict[str, Any] | None:
         """A recent recording that matters this much and was not announced yet.
@@ -1813,19 +1903,23 @@ class NoteDB:
         """Remember that the audio file is gone. The row stays, so a file that
         shows up again under the same path is not taken for a new recording.
 
-        purge also throws the transcript, title, summary and memo away.
+        purge also throws the transcript, summary, to-dos, appointments and memo
+        away (the one-line title stays, so the row can still be told apart).
+        A recording that waited to be transcribed again no longer waits: its
+        audio is gone, and the refine step may have it.
         """
         with self._lock:
             cur = self._conn.execute(
-                "UPDATE recordings SET audio_deleted_at = ?, archived = CASE WHEN ? THEN 1 ELSE archived END"
+                "UPDATE recordings SET audio_deleted_at = ?, redo = NULL,"
+                " archived = CASE WHEN ? THEN 1 ELSE archived END"
                 " WHERE id = ?",
                 (datetime.now().isoformat(timespec="seconds"), 1 if purge else 0, rec_id),
             )
             if cur.rowcount and purge:
                 self._conn.execute("DELETE FROM segments WHERE recording_id = ?", (rec_id,))
                 self._conn.execute(
-                    "UPDATE recordings SET summary = NULL, todos = NULL, note = NULL, starred = NULL,"
-                    " status = ?, progress = 100, refined_at = COALESCE(refined_at, audio_deleted_at)"
+                    "UPDATE recordings SET summary = NULL, todos = NULL, events = NULL, sent = NULL,"
+                    " note = NULL, starred = NULL, status = ?, progress = 100, refined_at = COALESCE(refined_at, audio_deleted_at)"
                     " WHERE id = ?",
                     (STATUS_DONE, rec_id),
                 )
