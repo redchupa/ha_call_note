@@ -17,6 +17,7 @@
           "calendar_entity": "Calendar for appointments (optional)",
           "notify_target": "Where to announce important recordings (optional)",
           "notify_min_importance": "Lowest importance to announce",
+          "push_hours": "Send to-dos, appointments and notices only for recordings of the last … hours",
           "purge_days": "Empty the put-away box after (days)",
           "embed_url": "Embedding server for meaning search (optional)",
           "embed_model": "Embedding model name",
@@ -28,13 +29,14 @@
           "active_start": "Same value in both hour fields means any time.",
           "db_dir": "Transcripts are stored here. If this folder is in your backups, so are your transcripts.",
           "fallback_stt_entity": "While the engine above is off, recordings of the last 7 days are transcribed with this one first, and again once the engine above is back.",
-          "calendar_entity": "Dated appointments found by the refine step are added to this calendar. Only for recordings of the last 30 days and dates that are not over.",
-          "notify_target": "For example notify.mobile_app_my_phone. A recording of the last 3 days that is scored at or above the number below is announced with its title and to-dos. Phone notifications pass through the vendor's push servers.",
+          "calendar_entity": "Dated appointments found by the refine step are added to this calendar. Only dates that are not over yet.",
+          "notify_target": "Pick from the list (more than one is fine). Phones appear as notify.mobile_app_…. The title and to-dos of a recent recording scored at or above the number below are sent. Phone notifications pass through the vendor's push servers.",
           "notify_min_importance": "1-100. Default 76.",
           "purge_days": "0 turns it off. The audio file of a recording is deleted this many days after it was put away. The transcript stays. Starred recordings, ones with a memo and ones you scored yourself are kept. Deleted files cannot be brought back. At least 7 days.",
           "embed_url": "Use a server on your own network only: transcripts are sent to this address. Any server that answers the OpenAI format (/v1/embeddings) works.",
           "embed_model": "Passed to the server as it is. Changing it makes all vectors again.",
-          "rerank_url": "Scores each candidate against your question so unrelated recordings are left out. Transcripts are sent to this address: use a server on your own network. It must answer the '/v1/rerank' format (query + documents)."
+          "rerank_url": "Scores each candidate against your question so unrelated recordings are left out. Transcripts are sent to this address: use a server on your own network. It must answer the '/v1/rerank' format (query + documents).",
+          "push_hours": "Default 24 (one day). 72 = 3 days, 168 = a week. A recording older than this is not sent to the to-do list, the calendar or as a notice when it is refined. It still shows in the panel."
         }
       }
     },
@@ -43,7 +45,7 @@
       "folder_not_found": "One of the folders does not exist.",
       "folder_not_allowed": "This folder cannot be used. The Home Assistant configuration folder and system folders cannot be recording folders.",
       "bad_url": "Enter an address that starts with http:// or https://.",
-      "bad_notify": "Enter a name that starts with notify.",
+      "bad_notify": "Only names that start with notify. can be used.",
       "purge_too_soon": "Enter 7 days or more, or 0 to turn it off."
     },
     "abort": {
@@ -67,6 +69,7 @@
           "calendar_entity": "Calendar for appointments (optional)",
           "notify_target": "Where to announce important recordings (optional)",
           "notify_min_importance": "Lowest importance to announce",
+          "push_hours": "Send to-dos, appointments and notices only for recordings of the last … hours",
           "purge_days": "Empty the put-away box after (days)",
           "embed_url": "Embedding server for meaning search (optional)",
           "embed_model": "Embedding model name",
@@ -74,13 +77,14 @@
         },
         "data_description": {
           "fallback_stt_entity": "While the engine above is off, recordings of the last 7 days are transcribed with this one first, and again once the engine above is back.",
-          "calendar_entity": "Dated appointments found by the refine step are added to this calendar. Only for recordings of the last 30 days and dates that are not over.",
-          "notify_target": "For example notify.mobile_app_my_phone. A recording of the last 3 days that is scored at or above the number below is announced with its title and to-dos. Phone notifications pass through the vendor's push servers.",
+          "calendar_entity": "Dated appointments found by the refine step are added to this calendar. Only dates that are not over yet.",
+          "notify_target": "Pick from the list (more than one is fine). Phones appear as notify.mobile_app_…. The title and to-dos of a recent recording scored at or above the number below are sent. Phone notifications pass through the vendor's push servers.",
           "notify_min_importance": "1-100. Default 76.",
           "purge_days": "0 turns it off. The audio file of a recording is deleted this many days after it was put away. The transcript stays. Starred recordings, ones with a memo and ones you scored yourself are kept. Deleted files cannot be brought back. At least 7 days.",
           "embed_url": "Use a server on your own network only: transcripts are sent to this address. Any server that answers the OpenAI format (/v1/embeddings) works.",
           "embed_model": "Passed to the server as it is. Changing it makes all vectors again.",
-          "rerank_url": "Scores each candidate against your question so unrelated recordings are left out. Transcripts are sent to this address: use a server on your own network. It must answer the '/v1/rerank' format (query + documents)."
+          "rerank_url": "Scores each candidate against your question so unrelated recordings are left out. Transcripts are sent to this address: use a server on your own network. It must answer the '/v1/rerank' format (query + documents).",
+          "push_hours": "Default 24 (one day). 72 = 3 days, 168 = a week. A recording older than this is not sent to the to-do list, the calendar or as a notice when it is refined. It still shows in the panel."
         }
       }
     },
@@ -89,7 +93,7 @@
       "folder_not_found": "One of the folders does not exist.",
       "folder_not_allowed": "This folder cannot be used. The Home Assistant configuration folder and system folders cannot be recording folders.",
       "bad_url": "Enter an address that starts with http:// or https://.",
-      "bad_notify": "Enter a name that starts with notify.",
+      "bad_notify": "Only names that start with notify. can be used.",
       "purge_too_soon": "Enter 7 days or more, or 0 to turn it off."
     }
   },

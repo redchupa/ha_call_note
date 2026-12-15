@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 import os
+from typing import Any
 
 import voluptuous as vol
 
@@ -22,6 +23,7 @@ from .audio_view import CallNoteAudioView
 from .const import (
     ATTR_RECORDING_ID,
     CONF_DB_DIR,
+    LIVE_OPTIONS,
     DOMAIN,
     SERVICE_RESCAN,
     SERVICE_RETRANSCRIBE,
@@ -42,6 +44,15 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 class CallNoteData:
     db: NoteDB
     engine: CallNoteEngine
+    # The options the engine was started with. Options that are read each time
+    # they are used (where to-dos, appointments and notices go) are left out,
+    # so changing those does not restart the engine.
+    started_with: dict[str, Any]
+
+
+def _engine_options(entry: ConfigEntry) -> dict[str, Any]:
+    conf = {**entry.data, **entry.options}
+    return {key: value for key, value in conf.items() if key not in LIVE_OPTIONS}
 
 
 type CallNoteConfigEntry = ConfigEntry[CallNoteData]
@@ -117,7 +128,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: CallNoteConfigEntry) -> 
             notification_id=f"{DOMAIN}_db_restored",
         )
     engine = CallNoteEngine(hass, entry, db)
-    entry.runtime_data = CallNoteData(db=db, engine=engine)
+    entry.runtime_data = CallNoteData(db=db, engine=engine, started_with=_engine_options(entry))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
     engine.start()
@@ -126,6 +137,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: CallNoteConfigEntry) -> 
 
 
 async def _async_reload(hass: HomeAssistant, entry: CallNoteConfigEntry) -> None:
+    if _engine_options(entry) == entry.runtime_data.started_with:
+        return  # only where results are sent changed: nothing to restart
     await hass.config_entries.async_reload(entry.entry_id)
 
 

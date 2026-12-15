@@ -1555,12 +1555,12 @@ class NoteDB:
 
     # ---- calendar, notification, emptying the put-away box ------------------
 
-    def claim_events(self, rec_id: int, recent_days: int = 30) -> list[dict[str, str]]:
+    def claim_events(self, rec_id: int, recent_hours: int = 24) -> list[dict[str, str]]:
         """The appointments of a recording, once: they are marked as offered.
         Only for a recent recording, and only dates that are not over yet, so
         refining years of old calls does not fill the calendar."""
         today = date.today().isoformat()
-        since = (datetime.now() - timedelta(days=recent_days)).isoformat(timespec="seconds")
+        since = (datetime.now() - timedelta(hours=recent_hours)).isoformat(timespec="seconds")
         with self._lock:
             row = self._conn.execute(
                 "SELECT events FROM recordings WHERE id = ? AND events IS NOT NULL"
@@ -1573,10 +1573,10 @@ class NoteDB:
             self._conn.commit()
         return [e for e in json.loads(row["events"]) if e.get("end", e["start"])[:10] >= today]
 
-    def claim_notice(self, rec_id: int, min_importance: int, recent_days: int = 3) -> dict[str, Any] | None:
+    def claim_notice(self, rec_id: int, min_importance: int, recent_hours: int = 24) -> dict[str, Any] | None:
         """A recent recording that matters this much and was not announced yet.
         It is marked as announced."""
-        since = (datetime.now() - timedelta(days=recent_days)).isoformat(timespec="seconds")
+        since = (datetime.now() - timedelta(hours=recent_hours)).isoformat(timespec="seconds")
         now = datetime.now().isoformat(timespec="seconds")
         with self._lock:
             row = self._conn.execute(
@@ -1593,8 +1593,9 @@ class NoteDB:
         rec["todos"] = json.loads(rec["todos"]) if rec["todos"] else []
         return rec
 
-    def recent(self, rec_id: int, days: int) -> bool:
-        since = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+    def recent(self, rec_id: int, hours: int) -> bool:
+        """Whether the recording was made within this many hours."""
+        since = (datetime.now() - timedelta(hours=hours)).isoformat(timespec="seconds")
         with self._lock:
             return bool(
                 self._conn.execute(

@@ -283,10 +283,12 @@ function themeVars(name, font) {
     --cn-on-primary: ${t.onPrimary}; --cn-scale: ${scale};`;
 }
 
+const MIN_LINES_HEIGHT = 260; // px; a shorter transcript box is not worth scrolling in
+
 const STYLE = `
 :host { display: block; height: 100%; }
 * { box-sizing: border-box; }
-.app { display: flex; flex-direction: column; height: 100vh; background: var(--cn-bg); color: var(--cn-text);
+.app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; background: var(--cn-bg); color: var(--cn-text);
   font-family: var(--paper-font-body1_-_font-family, Roboto, "Noto Sans KR", sans-serif); font-size: calc(14px * var(--cn-scale)); }
 header { display: flex; align-items: center; gap: 4px; height: var(--header-height, 56px); padding: 0 8px 0 4px; flex: none;
   background: var(--cn-head); color: var(--cn-head-text); border-bottom: 1px solid var(--cn-divider); position: relative; }
@@ -321,8 +323,23 @@ button.icon:hover { background: rgba(127,127,127,.15); }
   border-radius: 10px; padding: 6px 8px; font: inherit; font-size: 13px; cursor: pointer; text-align: left; }
 .swatch.on { border-color: var(--cn-primary); box-shadow: 0 0 0 1px var(--cn-primary); }
 .swatch i { width: 22px; height: 22px; border-radius: 50%; flex: none; border: 1px solid rgba(127,127,127,.4); }
-.body { flex: 1; display: grid; grid-template-columns: minmax(320px, 440px) 1fr; gap: 12px; padding: 0 16px 16px; min-height: 0; }
-.body.narrow { grid-template-columns: 1fr; }
+.body { flex: 1; display: grid; grid-template-columns: minmax(320px, 440px) 1fr; grid-template-rows: minmax(0, 1fr);
+  gap: 12px; padding: 0 16px 16px; min-height: 0; }
+.body.narrow { grid-template-columns: 1fr; padding: 0 8px 8px; }
+/* Phone: an open recording takes the whole screen. */
+.toolbar:has(+ .body.narrow.has-detail) { display: none; }
+.body.narrow.has-detail { padding-top: 8px; }
+/* "flow": the open recording scrolls as one page. Used on a phone, and on any
+   screen where the head, summary and player leave no room for a transcript
+   box that scrolls on its own. The player stays in view. */
+.detail.flow .card { height: auto; min-height: 100%; overflow: visible; }
+.detail.flow .lines { flex: none; overflow: visible; padding-bottom: 56px; }
+.detail.flow .player { position: sticky; top: 0; z-index: 2; background: var(--cn-card, var(--card-background-color, #fff)); }
+.body.narrow .dhead { flex-wrap: wrap; }
+.body.narrow .dhead .t { order: 9; flex: 0 0 100%; }
+.body.narrow .dhead #back { margin-right: auto; }
+.body.narrow .dhead h2 { white-space: normal; overflow-wrap: anywhere; }
+.body.narrow .line { padding-left: 10px; padding-right: 10px; }
 .body.narrow.has-detail .list { display: none; }
 .body.narrow:not(.has-detail) .detail { display: none; }
 .list, .detail { overflow-y: auto; min-height: 0; }
@@ -433,6 +450,18 @@ button.icon.on { color: #f5b301; }
 .gl-msg { font-size: 12px; color: var(--cn-text2); min-height: 16px; margin-bottom: 4px; }
 .gl-row small { color: var(--cn-text2); }
 .menu h3.sub { margin-top: 12px; }
+.set-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
+.set-field > span { font-size: 13px; font-weight: 500; }
+.set-field small { font-size: 12px; color: var(--cn-text2); line-height: 1.5; }
+.set-field select, .set-field input[type="number"] { font: inherit; color: var(--cn-text); background: var(--cn-card);
+  border: 1px solid var(--cn-divider); border-radius: 8px; padding: 7px 8px; width: 100%; color-scheme: light dark; }
+.set-targets { display: flex; flex-direction: column; max-height: 190px; overflow-y: auto; border: 1px solid var(--cn-divider);
+  border-radius: 8px; padding: 4px 8px; }
+.set-targets label { display: flex; align-items: center; gap: 8px; padding: 5px 0; cursor: pointer; overflow-wrap: anywhere; }
+.set-inline { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.set-inline input[type="number"] { width: 96px; }
+.set-foot { display: flex; align-items: center; gap: 8px; }
+.set-foot .gl-msg { flex: 1; margin: 0; }
 .rep { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 8px 14px 0; }
 .rep input { flex: 1; min-width: 90px; font: inherit; color: var(--cn-text); background: transparent; border: 1px solid var(--cn-divider);
   border-radius: 8px; padding: 6px 8px; }
@@ -526,9 +555,11 @@ class HaCallNotePanel extends HTMLElement {
         <header><span id="menu"></span><h1>통화 노트</h1><span class="stats" id="stats"></span>
           <button class="icon" id="glossBtn" title="자주 틀리는 단어 사전"><ha-icon icon="mdi:book-edit-outline"></ha-icon></button>
           <button class="icon" id="themeBtn" title="테마"><ha-icon icon="mdi:palette-outline"></ha-icon></button>
+          <button class="icon" id="setBtn" title="할 일·일정·알림 설정"><ha-icon icon="mdi:cog-outline"></ha-icon></button>
           <button class="icon" id="refresh" title="새로 고침"><ha-icon icon="mdi:refresh"></ha-icon></button>
           <div class="menu" id="themeMenu" hidden></div>
           <div class="menu wide" id="glossMenu" hidden></div>
+          <div class="menu wide" id="setMenu" hidden></div>
         </header>
         <div class="toolbar">
           <div class="search">
@@ -679,9 +710,24 @@ class HaCallNotePanel extends HTMLElement {
       this._applyTheme();
       this._renderThemeMenu();
     });
+    this._$("setBtn").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this._$("themeMenu").hidden = true;
+      this._$("glossMenu").hidden = true;
+      const menu = this._$("setMenu");
+      menu.hidden = !menu.hidden;
+      if (!menu.hidden) this._renderSettings();
+    });
+    this._$("setMenu").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const b = ev.target.closest("button");
+      if (b?.id === "setSave") this._saveSettings();
+      else if (b?.dataset.hours) this._$("setHours").value = b.dataset.hours;
+    });
     this._$("glossBtn").addEventListener("click", (ev) => {
       ev.stopPropagation();
       this._$("themeMenu").hidden = true;
+      this._$("setMenu").hidden = true;
       const menu = this._$("glossMenu");
       menu.hidden = !menu.hidden;
       if (!menu.hidden) this._renderGlossary();
@@ -702,6 +748,7 @@ class HaCallNotePanel extends HTMLElement {
     this.shadowRoot.addEventListener("click", () => {
       this._$("themeMenu").hidden = true;
       this._$("glossMenu").hidden = true;
+      this._$("setMenu").hidden = true;
     });
     this._$("list").addEventListener("click", (ev) => this._onListClick(ev));
     this._$("list").addEventListener("change", (ev) => {
@@ -730,6 +777,7 @@ class HaCallNotePanel extends HTMLElement {
 
   _toggleThemeMenu() {
     this._$("glossMenu").hidden = true;
+    this._$("setMenu").hidden = true;
     const menu = this._$("themeMenu");
     menu.hidden = !menu.hidden;
     if (!menu.hidden) this._renderThemeMenu();
@@ -755,6 +803,18 @@ class HaCallNotePanel extends HTMLElement {
     if (!body) return;
     body.classList.toggle("narrow", this._narrow || window.innerWidth < 800);
     body.classList.toggle("has-detail", !!this._detail);
+    this._fitDetail();
+  }
+
+  // Let the open recording scroll as one page when its transcript box would be too short to read.
+  _fitDetail() {
+    const detail = this._$("detail");
+    const lines = this._$("lines");
+    if (!detail) return;
+    detail.classList.remove("flow");
+    if (!lines) return;
+    const narrow = this._$("body").classList.contains("narrow");
+    if (narrow || lines.clientHeight < MIN_LINES_HEIGHT) detail.classList.add("flow");
   }
 
   async _refreshStats() {
@@ -1074,6 +1134,72 @@ class HaCallNotePanel extends HTMLElement {
       )
       .join("");
     this._$("list").innerHTML = `<div class="card">${rows}</div>`;
+  }
+
+  // ---- where to-dos, appointments and notices go ----------------------
+
+  async _renderSettings(message = "") {
+    const menu = this._$("setMenu");
+    let s;
+    try {
+      s = await this._ws({ type: `${DOMAIN}/settings` });
+    } catch (err) {
+      menu.innerHTML = `<div class="err">설정을 불러오지 못했어요: ${esc(err.message || err)}</div>`;
+      return;
+    }
+    const pick = (id, list, value, none) =>
+      `<select id="${id}"><option value="">${none}</option>${list
+        .map((o) => `<option value="${esc(o.value)}"${o.value === value ? " selected" : ""}>${esc(o.label)}</option>`)
+        .join("")}${value && !list.some((o) => o.value === value) ? `<option value="${esc(value)}" selected>${esc(value)} (지금은 없음)</option>` : ""}</select>`;
+    const targets = s.choices.notify
+      .map(
+        (o) =>
+          `<label><input type="checkbox" value="${esc(o.value)}"${s.notify_targets.includes(o.value) ? " checked" : ""}> ${esc(o.label)}</label>`,
+      )
+      .join("");
+    menu.innerHTML = `<h3>할 일 · 일정 · 알림</h3>
+      <div class="gl-msg">Claude로 다듬은 녹음에서 찾은 할 일·약속과 중요 통화 알림을 어디로 보낼지 정해요.</div>
+      <label class="set-field"><span>최근 몇 시간 안의 녹음만 보낼까요</span>
+        <div class="set-inline"><input type="number" id="setHours" min="1" max="8760" step="1" value="${s.push_hours}"> 시간
+          <button class="chip" data-hours="24">하루</button><button class="chip" data-hours="72">3일</button><button class="chip" data-hours="168">일주일</button></div>
+        <small>녹음한 지 이 시간이 지난 통화는 다듬어도 할 일·일정·알림으로 보내지 않아요. 패널에는 그대로 보여요.</small></label>
+      <label class="set-field"><span>할 일을 넣을 목록</span>${pick("setTodo", s.choices.todo, s.todo_entity, "넣지 않음")}</label>
+      <label class="set-field"><span>일정을 넣을 캘린더</span>${pick("setCal", s.choices.calendar, s.calendar_entity, "넣지 않음")}
+        <small>아직 지나지 않은 날짜의 약속만 넣어요.</small></label>
+      <div class="set-field"><span>중요 통화 알림 받을 곳</span>
+        <div class="set-targets" id="setTargets">${targets || `<small>알림을 받을 수 있는 곳이 없어요. 휴대폰에 Home Assistant 앱을 설치하면 여기에 나와요.</small>`}</div>
+        <small>여러 곳을 고를 수 있어요. 아무것도 고르지 않으면 알림을 보내지 않아요. 휴대폰 알림은 제조사의 알림 서버를 거쳐요.</small></div>
+      <label class="set-field"><span>알림을 보낼 최소 중요도 (1~100)</span>
+        <input type="number" id="setMin" min="1" max="100" step="1" value="${s.notify_min_importance}">
+        <small>기본 76 (꼭 보관). 이 점수 이상으로 판정된 녹음만 알려요.</small></label>
+      <div class="set-foot"><div class="gl-msg" id="setMsg">${esc(message)}</div><button class="chip on" id="setSave">저장</button></div>`;
+  }
+
+  async _saveSettings() {
+    const msg = this._$("setMsg");
+    const hours = Math.round(Number(this._$("setHours").value));
+    const least = Math.round(Number(this._$("setMin").value));
+    if (!(hours >= 1 && hours <= 8760)) {
+      msg.textContent = "시간은 1~8760 사이로 넣어 주세요.";
+      return;
+    }
+    if (!(least >= 1 && least <= 100)) {
+      msg.textContent = "중요도는 1~100 사이로 넣어 주세요.";
+      return;
+    }
+    try {
+      await this._ws({
+        type: `${DOMAIN}/set_settings`,
+        push_hours: hours,
+        notify_min_importance: least,
+        todo_entity: this._$("setTodo").value,
+        calendar_entity: this._$("setCal").value,
+        notify_targets: [...this._$("setTargets").querySelectorAll("input:checked")].map((c) => c.value),
+      });
+      await this._renderSettings("저장했어요. 다음에 다듬는 녹음부터 적용돼요.");
+    } catch (err) {
+      msg.textContent = `저장하지 못했어요: ${err.message || err}`;
+    }
   }
 
   // ---- word list ------------------------------------------------------
@@ -1547,6 +1673,7 @@ class HaCallNotePanel extends HTMLElement {
       if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) this._saveLine(Number(line.dataset.idx), ev.target.value);
     });
     this._renderLines();
+    this._fitDetail();
     if (this._detail.focusIdx !== null && this._detail.focusIdx !== undefined) this._scrollTo(this._detail.focusIdx);
   }
 
@@ -1801,9 +1928,17 @@ class HaCallNotePanel extends HTMLElement {
     if (!line) return;
     line.classList.add("now");
     if (this._$("follow")?.checked) {
-      const box = linesEl.getBoundingClientRect();
+      let { top, bottom } = linesEl.getBoundingClientRect();
+      if (linesEl.scrollHeight <= linesEl.clientHeight + 1) {
+        // Phone layout: the page scrolls, not the transcript box, and the player covers the top.
+        const detail = this._$("detail");
+        const page = detail.getBoundingClientRect();
+        const player = detail.querySelector(".player:not([hidden])")?.getBoundingClientRect();
+        top = Math.max(page.top, player ? player.bottom : page.top);
+        bottom = page.bottom;
+      }
       const r = line.getBoundingClientRect();
-      if (r.top < box.top || r.bottom > box.bottom) line.scrollIntoView({ block: "center", behavior: "smooth" });
+      if (r.top < top || r.bottom > bottom) line.scrollIntoView({ block: "center", behavior: "smooth" });
     }
   }
 }

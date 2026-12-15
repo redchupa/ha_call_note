@@ -17,12 +17,21 @@ from .const import (
     CONF_FOLDERS,
     CONF_NOTIFY,
     CONF_NOTIFY_MIN,
+    CONF_PUSH_HOURS,
     CONF_TODO_ENTITY,
     DEFAULT_NOTIFY_MIN,
     DOMAIN,
     SIGNAL_UPDATED,
 )
 from .db import CATEGORIES, CATEGORY_FILTERS, DIRECTIONS, IMPORTANCE_PARTS, MAX_DIGEST, SUBCATEGORIES, taxonomy
+from .outbox import (
+    MAX_NOTIFY_TARGETS,
+    MAX_PUSH_HOURS,
+    bad_notify_targets,
+    notify_choices,
+    notify_targets,
+    push_hours,
+)
 from .scanner import delete_file
 
 _LOGGER = logging.getLogger(__name__)
@@ -58,6 +67,8 @@ def async_register(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_people_queue)
     websocket_api.async_register_command(hass, ws_set_person_digest)
     websocket_api.async_register_command(hass, ws_semantic_search)
+    websocket_api.async_register_command(hass, ws_settings)
+    websocket_api.async_register_command(hass, ws_set_settings)
 
 
 def _date(value: Any) -> date:
@@ -306,7 +317,9 @@ async def ws_set_refined(hass: HomeAssistant, connection: websocket_api.ActiveCo
     added = 0
     # Only the first time, so refining again adds no duplicates; and only for a
     # recent recording, so working through years of old calls does not fill the list.
-    recent = await hass.async_add_executor_job(db.recent, msg["recording_id"], RECENT_DAYS)
+    recent = await hass.async_add_executor_job(
+        db.recent, msg["recording_id"], push_hours(_conf(hass).get(CONF_PUSH_HOURS))
+    )
     if not before["todos"] and recent:
         after = await hass.async_add_executor_job(db.get_recording, msg["recording_id"])
         added = await _add_todos(hass, after["todos"] if after else [])
@@ -319,9 +332,6 @@ async def ws_set_refined(hass: HomeAssistant, connection: websocket_api.ActiveCo
     )
 
 
-RECENT_DAYS = 30
-
-
 def _conf(hass: HomeAssistant) -> dict[str, Any]:
     entries = hass.config_entries.async_loaded_entries(DOMAIN)
     return {**entries[0].data, **entries[0].options} if entries else {}
@@ -329,10 +339,13 @@ def _conf(hass: HomeAssistant) -> dict[str, Any]:
 
 async def _add_events(hass: HomeAssistant, db: Any, rec_id: int) -> int:
     """Put dated appointments in the calendar chosen in the options, when one is chosen."""
-    entity_id = _conf(hass).get(CONF_CALENDAR_ENTITY)
+    conf = _conf(hass)
+    entity_id = conf.get(CONF_CALENDAR_ENTITY)
     if not entity_id:
         return 0
-    events = await hass.async_add_executor_job(db.claim_events, rec_id, RECENT_DAYS)
+    events = await hass.async_add_executor_job(
+        db.claim_events, rec_id, push_hours(conf.get(CONF_PUSH_HOURS))
+    )
     if not events:
         return 0
     rec = await hass.async_add_executor_job(db.get_recording, rec_id)
@@ -364,27 +377,123 @@ async def _add_events(hass: HomeAssistant, db: Any, rec_id: int) -> int:
 async def _announce(hass: HomeAssistant, db: Any, rec_id: int) -> bool:
     """Tell the owner about a recent recording that matters, when they asked for that."""
     conf = _conf(hass)
-    target = (conf.get(CONF_NOTIFY) or "").strip()
-    if not target.startswith("notify."):
+    targets = [t for t in notify_targets(conf.get(CONF_NOTIFY)) if t.startswith("notify.")]
+    if not targets:
         return False
     least = int(conf.get(CONF_NOTIFY_MIN) or DEFAULT_NOTIFY_MIN)
-    rec = await hass.async_add_executor_job(db.claim_notice, rec_id, least)
+    rec = await hass.async_add_executor_job(
+        db.claim_notice, rec_id, least, push_hours(conf.get(CONF_PUSH_HOURS))
+    )
     if rec is None:
         return False
     lines = [rec["title"], *[f"· {item}" for item in rec["todos"][:5]]]
     payload = {"title": f"중요 통화 ({rec['importance']}점) · {rec.get('who') or '녹음'}", "message": "\n".join(lines)}
-    try:
-        name = target.split(".", 1)[1]
-        if hass.services.has_service("notify", name):
-            await hass.services.async_call("notify", name, payload, blocking=True)
-        else:
-            await hass.services.async_call(
-                "notify", "send_message", {"entity_id": target, **payload}, blocking=True
-            )
-    except Exception as err:
-        _LOGGER.warning("Could not send the notification: %s", type(err).__name__)
-        return False
-    return True
+    sent = False
+    for target in targets:
+        try:
+            await _send_notice(hass, target, payload)
+            sent = True
+        except Exception as err:  # one phone that is away must not stop the others
+            _LOGGER.warning("Could not send the notification to %s: %s", target, type(err).__name__)
+    return sent
+
+
+async def _send_notice(hass: HomeAssistant, target: str, payload: dict[str, str]) -> None:
+    """A notify entity gets notify.send_message; anything else is a notify action."""
+    name = target.split(".", 1)[1]
+    if hass.states.get(target) is None and hass.services.has_service("notify", name):
+        await hass.services.async_call("notify", name, payload, blocking=True)
+    else:
+        await hass.services.async_call(
+            "notify", "send_message", {"entity_id": target, **payload}, blocking=True
+        )
+
+
+# ---- settings the owner may change from the panel ----------------------------
+
+
+def _choices(hass: HomeAssistant, domain: str) -> list[dict[str, str]]:
+    found = [
+        {"value": state.entity_id, "label": state.name or state.entity_id}
+        for state in hass.states.async_all(domain)
+    ]
+    return sorted(found, key=lambda item: item["label"].lower())
+
+
+def _settings(hass: HomeAssistant) -> dict[str, Any]:
+    conf = _conf(hass)
+    chosen = notify_targets(conf.get(CONF_NOTIFY))
+    return {
+        "todo_entity": conf.get(CONF_TODO_ENTITY) or "",
+        "calendar_entity": conf.get(CONF_CALENDAR_ENTITY) or "",
+        "notify_targets": chosen,
+        "notify_min_importance": int(conf.get(CONF_NOTIFY_MIN) or DEFAULT_NOTIFY_MIN),
+        "push_hours": push_hours(conf.get(CONF_PUSH_HOURS)),
+        "choices": {
+            "todo": _choices(hass, "todo"),
+            "calendar": _choices(hass, "calendar"),
+            "notify": notify_choices(
+                [(s.entity_id, s.name) for s in hass.states.async_all("notify")],
+                list(hass.services.async_services_for_domain("notify")),
+                chosen,
+            ),
+        },
+    }
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/settings"})
+@callback
+def ws_settings(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    if not hass.config_entries.async_loaded_entries(DOMAIN):
+        connection.send_error(msg["id"], "not_loaded", "Call Note is not set up")
+        return
+    connection.send_result(msg["id"], _settings(hass))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/set_settings",
+        vol.Optional("todo_entity"): vol.All(str, vol.Length(max=255)),  # '' = none
+        vol.Optional("calendar_entity"): vol.All(str, vol.Length(max=255)),
+        vol.Optional("notify_targets"): vol.All(
+            [vol.All(str, vol.Length(max=255))], vol.Length(max=MAX_NOTIFY_TARGETS)
+        ),
+        vol.Optional("notify_min_importance"): vol.All(int, vol.Range(min=1, max=100)),
+        vol.Optional("push_hours"): vol.All(int, vol.Range(min=1, max=MAX_PUSH_HOURS)),
+    }
+)
+@callback
+def ws_set_settings(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    entries = hass.config_entries.async_loaded_entries(DOMAIN)
+    if not entries:
+        connection.send_error(msg["id"], "not_loaded", "Call Note is not set up")
+        return
+    entry = entries[0]
+    options = dict(entry.options)
+    for key, conf_key, domain in (
+        ("todo_entity", CONF_TODO_ENTITY, "todo"),
+        ("calendar_entity", CONF_CALENDAR_ENTITY, "calendar"),
+    ):
+        if key not in msg:
+            continue
+        value = msg[key].strip()
+        if value and (not value.startswith(f"{domain}.") or hass.states.get(value) is None):
+            connection.send_error(msg["id"], "invalid_format", f"Unknown {domain} entity")
+            return
+        options[conf_key] = value
+    if "notify_targets" in msg:
+        if bad_notify_targets(msg["notify_targets"]):
+            connection.send_error(msg["id"], "invalid_format", "A notify target starts with notify.")
+            return
+        options[CONF_NOTIFY] = notify_targets(msg["notify_targets"])
+    if "notify_min_importance" in msg:
+        options[CONF_NOTIFY_MIN] = msg["notify_min_importance"]
+    if "push_hours" in msg:
+        options[CONF_PUSH_HOURS] = msg["push_hours"]
+    hass.config_entries.async_update_entry(entry, options=options)
+    connection.send_result(msg["id"], _settings(hass))
 
 
 async def _add_todos(hass: HomeAssistant, todos: list[str]) -> int:

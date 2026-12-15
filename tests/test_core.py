@@ -1276,3 +1276,39 @@ def test_meaning_search_words_and_candidates(store):
     assert set(chunks) == {ids["a"], ids["c"]}
     assert chunks[ids["c"]][0]["idx"] is None and "이사 준비" in chunks[ids["c"]][0]["text"]
     assert "[me]" not in chunks[ids["a"]][0]["text"]  # speaker marks are not searched
+
+
+def test_notify_targets_and_push_window(store):
+    outbox = _load("outbox")
+    assert outbox.notify_targets(None) == []
+    assert outbox.notify_targets(" notify.mobile_app_phone ") == ["notify.mobile_app_phone"]  # older versions stored text
+    assert outbox.notify_targets(["notify.a", "notify.a", "", " notify.b"]) == ["notify.a", "notify.b"]
+    assert not outbox.bad_notify_targets(["notify.a"]) and not outbox.bad_notify_targets("")
+    assert outbox.bad_notify_targets(["light.kitchen"]) and outbox.bad_notify_targets(["notify."])
+    assert [outbox.push_hours(v) for v in (None, "", 0, "x", 72, "168", -5, 10**9)] == [24, 24, 24, 24, 72, 168, 1, 8760]
+    choices = outbox.notify_choices(
+        [("notify.kitchen_display", "주방 화면")],
+        ["mobile_app_phone", "send_message", "persistent_notification"],
+        ["notify.mobile_app_old_phone"],
+    )
+    assert [c["value"] for c in choices] == [
+        "notify.mobile_app_old_phone",  # still chosen, so it stays in the list
+        "notify.mobile_app_phone",
+        "notify.persistent_notification",
+        "notify.kitchen_display",
+    ]
+    assert choices[0]["label"].endswith("(지금은 없음)") and choices[-1]["label"] == "주방 화면 (notify.kitchen_display)"
+
+    # Only a recording made within the window gives to-dos, appointments and a notice.
+    now = datetime.now()
+    soon = (date.today() + timedelta(days=3)).isoformat()
+    fresh = _done(store, "/m/f.m4a", "call", "가", now - timedelta(hours=2), ["오늘 통화"])
+    older = _done(store, "/m/o.m4a", "call", "가", now - timedelta(hours=30), ["그제 통화"])
+    for rid in (fresh, older):
+        store.set_refined(rid, "약속", [], todos=["전화하기"], events=[{"title": "방문", "start": soon}], importance=90)
+    assert store.recent(fresh, 24) and not store.recent(older, 24) and store.recent(older, 72)
+    assert len(store.claim_events(fresh)) == 1 and store.claim_events(older) == []
+    assert store.claim_notice(fresh, 76) is not None and store.claim_notice(older, 76) is None
+    # A wider window lets the older one through, once.
+    assert len(store.claim_events(older, 72)) == 1 and store.claim_events(older, 72) == []
+    assert store.claim_notice(older, 76, 72) is not None and store.claim_notice(older, 76, 72) is None

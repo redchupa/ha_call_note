@@ -16,10 +16,14 @@ CONF_FALLBACK_STT = "fallback_stt_entity"
 CONF_CALENDAR_ENTITY = "calendar_entity"
 CONF_NOTIFY = "notify_target"
 CONF_NOTIFY_MIN = "notify_min_importance"
+CONF_PUSH_HOURS = "push_hours"
 CONF_PURGE_DAYS = "purge_days"
 CONF_EMBED_URL = "embed_url"
 CONF_EMBED_MODEL = "embed_model"
 CONF_RERANK_URL = "rerank_url"
+
+# Read each time they are used, so changing them does not restart the engine.
+LIVE_OPTIONS = (CONF_TODO_ENTITY, CONF_CALENDAR_ENTITY, CONF_NOTIFY, CONF_NOTIFY_MIN, CONF_PUSH_HOURS)
 
 DEFAULT_LANGUAGE = "ko"
 DEFAULT_SCAN_INTERVAL = 10  # minutes
@@ -44,7 +48,7 @@ DEVICE_MANUFACTURER = "우*만"
 DEVICE_MODEL = "토스 1000-1261-7813"
 DEVICE_SW_VERSION = "커피 한잔은 사랑입니다"
 
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 PANEL_URL = "call-note"
 PANEL_TITLE = "통화 노트"
 PANEL_ICON = "mdi:phone-message"

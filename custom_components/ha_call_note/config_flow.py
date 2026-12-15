@@ -25,6 +25,7 @@ from .const import (
     CONF_NOTIFY,
     CONF_NOTIFY_MIN,
     CONF_PURGE_DAYS,
+    CONF_PUSH_HOURS,
     CONF_SCAN_INTERVAL,
     CONF_STT_ENTITY,
     CONF_TODO_ENTITY,
@@ -38,6 +39,13 @@ from .const import (
     MIN_PURGE_DAYS,
 )
 from .engine import parse_folders
+from .outbox import (
+    DEFAULT_PUSH_HOURS,
+    MAX_PUSH_HOURS,
+    bad_notify_targets,
+    notify_choices,
+    notify_targets,
+)
 from .scanner import unsafe_folder
 
 _HOUR = selector.NumberSelector(
@@ -46,6 +54,12 @@ _HOUR = selector.NumberSelector(
 
 
 def _schema(hass: HomeAssistant, current: dict[str, Any]) -> vol.Schema:
+    chosen = notify_targets(current.get(CONF_NOTIFY))
+    targets = notify_choices(
+        [(s.entity_id, s.name) for s in hass.states.async_all("notify")],
+        list(hass.services.async_services_for_domain("notify")),
+        chosen,
+    )
     return vol.Schema(
         {
             vol.Required(
@@ -92,12 +106,28 @@ def _schema(hass: HomeAssistant, current: dict[str, Any]) -> vol.Schema:
             ): selector.EntitySelector(selector.EntitySelectorConfig(domain="calendar")),
             # Optional: tell the owner about a new recording that matters.
             vol.Optional(
-                CONF_NOTIFY, description={"suggested_value": current.get(CONF_NOTIFY)}
-            ): selector.TextSelector(),
+                CONF_NOTIFY, description={"suggested_value": chosen}
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[selector.SelectOptionDict(**t) for t in targets],
+                    multiple=True,
+                    custom_value=True,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
             vol.Required(
                 CONF_NOTIFY_MIN, default=current.get(CONF_NOTIFY_MIN, DEFAULT_NOTIFY_MIN)
             ): selector.NumberSelector(
                 selector.NumberSelectorConfig(min=1, max=100, step=1, mode=selector.NumberSelectorMode.BOX)
+            ),
+            # To-dos, appointments and notices are only sent for a recording this recent.
+            vol.Required(
+                CONF_PUSH_HOURS, default=current.get(CONF_PUSH_HOURS, DEFAULT_PUSH_HOURS)
+            ): selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=1, max=MAX_PUSH_HOURS, step=1, unit_of_measurement="h",
+                    mode=selector.NumberSelectorMode.BOX,
+                )
             ),
             # 0 = never. Otherwise audio files are deleted this many days after
             # their recording was put away.
@@ -144,8 +174,7 @@ async def _validate(hass: HomeAssistant, user_input: dict[str, Any]) -> dict[str
         url = (user_input.get(key) or "").strip()
         if url and not url.startswith(("http://", "https://")):
             return {key: "bad_url"}
-    target = (user_input.get(CONF_NOTIFY) or "").strip()
-    if target and not target.startswith("notify."):
+    if bad_notify_targets(user_input.get(CONF_NOTIFY)):
         return {CONF_NOTIFY: "bad_notify"}
     if 0 < int(user_input.get(CONF_PURGE_DAYS) or 0) < MIN_PURGE_DAYS:
         return {CONF_PURGE_DAYS: "purge_too_soon"}
@@ -154,11 +183,14 @@ async def _validate(hass: HomeAssistant, user_input: dict[str, Any]) -> dict[str
 
 def _normalize(user_input: dict[str, Any]) -> dict[str, Any]:
     data = dict(user_input)
-    for key in (CONF_SCAN_INTERVAL, CONF_ACTIVE_START, CONF_ACTIVE_END, CONF_NOTIFY_MIN, CONF_PURGE_DAYS):
+    for key in (
+        CONF_SCAN_INTERVAL, CONF_ACTIVE_START, CONF_ACTIVE_END, CONF_NOTIFY_MIN, CONF_PURGE_DAYS, CONF_PUSH_HOURS,
+    ):
         data[key] = int(data[key])
-    for key in (CONF_EMBED_URL, CONF_NOTIFY, CONF_EMBED_MODEL, CONF_RERANK_URL):
+    for key in (CONF_EMBED_URL, CONF_EMBED_MODEL, CONF_RERANK_URL):
         if key in data:
             data[key] = str(data[key]).strip()
+    data[CONF_NOTIFY] = notify_targets(data.get(CONF_NOTIFY))
     return data
 
 
