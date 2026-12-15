@@ -6,10 +6,17 @@
 const DOMAIN = "ha_call_note";
 const KIND_LABEL = { call: "통화", voice: "음성 메모", other: "기타" };
 const CATEGORY_LABEL = {
-  work: "업무", personal: "개인", family: "가족", service: "고객센터·AS", delivery: "택배·배달",
-  ad: "광고", spam: "스팸", empty: "내용 없음", other: "기타",
+  work: "업무", client: "거래처·영업", finance: "금융·보험", public: "관공서·행정", health: "병원·건강",
+  family: "가족", kids: "육아·학교", personal: "지인", home: "집·부동산·수리", car: "차량",
+  booking: "예약·방문", shopping: "쇼핑·구매", service: "고객센터·AS", delivery: "택배·배달",
+  memo: "메모·아이디어", wrong: "잘못 걸린 전화", ad: "광고", spam: "스팸", empty: "내용 없음", other: "기타",
 };
-const IMPORTANT_FROM = 4; // the "중요" chip shows this importance and above
+// What an importance (1-100) is made of: label and the most points a part can get.
+const PART_LABEL = {
+  money: ["돈·계약", 25], promise: ["약속·기한", 20], info: ["다시 찾을 정보", 20],
+  relation: ["상대의 중요도", 15], unique: ["다시 구하기 어려움", 10], density: ["내용의 양", 10],
+};
+const IMPORTANCE_STEPS = [90, 80, 70, 60, 50, 40, 30, 20, 10];
 const PAGE = 100;
 const SEARCH_LIMIT = 500;
 const SIGN_SECONDS = 6 * 3600; // long enough to listen to a three-hour call
@@ -155,13 +162,14 @@ function who(rec) {
   return String(rec.name || "").replace(/\.[^.]+$/, "") || "이름 없는 녹음";
 }
 
-// How much a recording is worth keeping: five dots and what kind of call it was.
+// How much a recording is worth keeping (1-100) and what kind of call it was.
 function impBadge(rec) {
   const n = rec.importance;
   const cat = CATEGORY_LABEL[rec.category] ? `<span class="badge">${CATEGORY_LABEL[rec.category]}</span>` : "";
   const gone = rec.audio_deleted_at ? `<span class="badge" title="음성 파일을 지운 녹음">음성 없음</span>` : "";
   if (!n) return cat + gone;
-  return `<span class="imp i${n}" title="중요도 ${n}/5">${"●".repeat(n)}${"○".repeat(5 - n)}</span>${cat}${gone}`;
+  const band = n >= 76 ? 5 : n >= 56 ? 4 : n >= 36 ? 3 : n >= 16 ? 2 : 1;
+  return `<span class="imp i${band}" title="중요도 ${n}/100">${n}</span>${cat}${gone}`;
 }
 
 function megabytes(bytes) {
@@ -303,9 +311,17 @@ audio { width: 100%; }
 .line.fixed .txt { text-decoration: underline dotted rgba(var(--cn-rgb), .55); text-underline-offset: 4px; }
 .star { color: #f5b301; flex: none; }
 [hidden] { display: none !important; }
-.imp { font-size: 9px; letter-spacing: 1px; color: var(--cn-text2); flex: none; white-space: nowrap; }
-.imp.i4, .imp.i5 { color: var(--cn-primary); }
+.imp { font-size: 11px; font-weight: 600; line-height: 16px; min-width: 16px; text-align: center; padding: 0 5px;
+  border: 1px solid var(--cn-divider); border-radius: 9px; color: var(--cn-text2); flex: none; white-space: nowrap; }
+.imp.i4 { color: var(--cn-primary); border-color: var(--cn-primary); }
+.imp.i5 { color: #fff; background: var(--cn-primary); border-color: var(--cn-primary); }
 .imp.i1 { opacity: .55; }
+.sel { border: 1px solid var(--cn-divider); background: var(--cn-card); color: inherit; border-radius: 16px;
+  padding: 3px 8px; font: inherit; font-size: 13px; cursor: pointer; max-width: 180px; }
+.sel.on { border-color: var(--cn-primary); color: var(--cn-primary); }
+.num { width: 56px; border: 1px solid var(--cn-divider); background: var(--cn-card); color: inherit; border-radius: 8px;
+  padding: 3px 6px; font: inherit; font-size: 13px; text-align: right; }
+.improw .parts { flex-basis: 100%; font-size: 12px; }
 .improw { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 14px 0; font-size: 13px; color: var(--cn-text2); }
 .improw .gap { flex: 1; }
 .chip.danger { border-color: var(--error-color, #db4437); color: var(--error-color, #db4437); background: none; }
@@ -350,7 +366,8 @@ class HaCallNotePanel extends HTMLElement {
     this._to = "";
     this._who = ""; // only this person's recordings
     this._starred = false;
-    this._important = false; // only importance IMPORTANT_FROM and above
+    this._minImp = 0; // only this importance and above; 0 = all
+    this._category = ""; // only this category
     this._archived = false; // looking at the recordings that were put away
     this._people = null; // list of people while the "상대별" view is open
     this._recordings = [];
@@ -440,7 +457,8 @@ class HaCallNotePanel extends HTMLElement {
             <button class="chip" data-kind="other">기타</button>
             <span class="sep"></span>
             <button class="chip" id="starChip" data-star="1" title="별표한 녹음만">★ 별표</button>
-            <button class="chip" id="impChip" data-imp="1" title="중요도 4 이상만">중요</button>
+            <select class="sel" id="impSel" title="고른 점수 이상인 녹음만 보기"><option value="">중요도 전체</option>${IMPORTANCE_STEPS.map((n) => `<option value="${n}">${n}점 이상</option>`).join("")}</select>
+            <select class="sel" id="catSel" title="통화 종류로 골라 보기"><option value="">종류 전체</option></select>
             <button class="chip" id="archChip" data-arch="1" title="다시 볼 필요 없다고 정리된 녹음 (광고·스팸·내용 없음 등)">정리함</button>
             <button class="chip" id="peopleChip" data-people="1" title="상대별로 모아 보기">상대별</button>
             <button class="chip who on" id="whoChip" data-clearwho="1" title="이 상대만 보는 중. 누르면 해제" hidden></button>
@@ -504,16 +522,22 @@ class HaCallNotePanel extends HTMLElement {
       const b = ev.target.closest("[data-purge]");
       if (b) this._renderArchBar(b.dataset.purge);
     });
+    this._$("kinds").addEventListener("change", (ev) => {
+      const sel = ev.target.closest(".sel");
+      if (!sel) return;
+      if (sel.id === "impSel") this._minImp = Number(sel.value) || 0;
+      else this._category = sel.value;
+      sel.classList.toggle("on", !!sel.value);
+      this._run();
+    });
     this._$("kinds").addEventListener("click", (ev) => {
       const chip = ev.target.closest(".chip");
       if (!chip) return;
-      if (chip.dataset.imp) {
-        this._important = !this._important;
-        chip.classList.toggle("on", this._important);
-      } else if (chip.dataset.arch) {
+      if (chip.dataset.arch) {
         this._archived = !this._archived;
         chip.classList.toggle("on", this._archived);
         this._renderArchBar();
+        this._refreshCategories();
       }
       if (chip.dataset.kind !== undefined) {
         this._kind = chip.dataset.kind;
@@ -651,6 +675,24 @@ class HaCallNotePanel extends HTMLElement {
     } catch (_err) {
       /* stats are decoration; the list shows the real error */
     }
+    this._refreshCategories();
+  }
+
+  // The category filter lists only categories that hold recordings, with how many.
+  async _refreshCategories() {
+    const sel = this._$("catSel");
+    if (!sel) return;
+    try {
+      const res = await this._ws({ type: `${DOMAIN}/categories`, archived: this._archived });
+      const rows = res.categories.slice();
+      if (this._category && !rows.some((c) => c.category === this._category)) rows.push({ category: this._category, count: 0 });
+      sel.innerHTML = `<option value="">종류 전체</option>` + rows
+        .map((c) => `<option value="${esc(c.category)}">${esc(CATEGORY_LABEL[c.category] || c.category)} (${c.count.toLocaleString()})</option>`)
+        .join("");
+      sel.value = this._category;
+    } catch (_err) {
+      /* the filter keeps its old options */
+    }
   }
 
   _filters() {
@@ -660,7 +702,8 @@ class HaCallNotePanel extends HTMLElement {
     if (this._to) f.date_to = this._to;
     if (this._who) f.who = this._who;
     if (this._starred) f.starred = true;
-    if (this._important) f.min_importance = IMPORTANT_FROM;
+    if (this._minImp) f.min_importance = this._minImp;
+    if (this._category) f.category = this._category;
     if (this._archived) f.archived = true;
     return f;
   }
@@ -708,13 +751,56 @@ class HaCallNotePanel extends HTMLElement {
         <button class="chip" data-del="no">취소</button>`;
       return;
     }
-    const dots = [1, 2, 3, 4, 5]
-      .map((n) => `<button class="chip${rec.importance === n ? " on" : ""}" data-impset="${n}" title="중요도 ${n}">${n}</button>`)
-      .join("");
     const by = { user: "직접 정함", claude: "자동 판정", auto: "내용 없음" }[rec.importance_by] || "아직 판정 전";
-    row.innerHTML = `<span title="1: 다시 볼 일 없음 · 3: 보통 · 5: 꼭 보관">중요도</span>${dots}<span>${by}</span><span class="gap"></span>
+    const cats = Object.entries(CATEGORY_LABEL)
+      .map(([key, label]) => `<option value="${key}"${rec.category === key ? " selected" : ""}>${label}</option>`)
+      .join("");
+    let parts = "";
+    try {
+      const p = rec.importance_parts ? JSON.parse(rec.importance_parts) : null;
+      if (p) {
+        parts = `<div class="parts">${Object.entries(PART_LABEL)
+          .filter(([key]) => key in p)
+          .map(([key, [label, top]]) => `${label} ${Number(p[key])}/${top}`)
+          .join(" · ")}</div>`;
+      }
+    } catch (_err) {
+      parts = "";
+    }
+    row.innerHTML = `<span title="15 이하: 정리함 · 36~55: 보통 · 56 이상: 중요 · 76 이상: 꼭 보관">중요도</span>
+      <input class="num" id="impNum" type="number" min="1" max="100" inputmode="numeric" value="${rec.importance || ""}" placeholder="–" title="1~100 사이로 직접 정해요. 비우면 지워요">
+      <span>/100 · ${by}</span>
+      <select class="sel" id="catSet" title="통화 종류"><option value="">종류 없음</option>${cats}</select><span class="gap"></span>
       <button class="chip${rec.archived === 1 ? " on" : ""}" id="archBtn" title="목록과 검색에서 빼요. 정리함에서 다시 꺼낼 수 있어요">${rec.archived === 1 ? "정리함에서 꺼내기" : "정리함으로"}</button>
-      ${rec.audio_deleted_at ? "" : `<button class="chip danger" data-del="ask">음성 파일 삭제</button>`}`;
+      ${rec.audio_deleted_at ? "" : `<button class="chip danger" data-del="ask">음성 파일 삭제</button>`}${parts}`;
+  }
+
+  async _onImpChange(ev) {
+    const rec = this._detail?.rec;
+    const t = ev.target;
+    if (!rec || !t) return;
+    try {
+      if (t.id === "impNum") {
+        const n = Math.round(Number(t.value));
+        const importance = t.value.trim() === "" || !n ? 0 : Math.max(1, Math.min(100, n));
+        await this._ws({ type: `${DOMAIN}/set_mark`, recording_id: rec.id, importance });
+        Object.assign(rec, { importance: importance || null, importance_by: importance ? "user" : null, importance_parts: null });
+      } else if (t.id === "catSet") {
+        await this._ws({ type: `${DOMAIN}/set_mark`, recording_id: rec.id, category: t.value });
+        Object.assign(rec, { category: t.value || null, category_by: t.value ? "user" : null });
+        this._refreshCategories();
+      } else {
+        return;
+      }
+      for (const r of this._recordings) {
+        if (r.id === rec.id) Object.assign(r, { importance: rec.importance, importance_by: rec.importance_by, category: rec.category });
+      }
+      this._renderImpRow();
+      if (!this._people && !this._hits) this._renderList();
+    } catch (err) {
+      const row = this._$("impRow");
+      if (row) row.innerHTML = `<span class="err">하지 못했어요: ${esc(err.message || err)}</span> <button class="chip" data-del="no">확인</button>`;
+    }
   }
 
   async _onImpRow(ev) {
@@ -722,16 +808,7 @@ class HaCallNotePanel extends HTMLElement {
     const rec = this._detail?.rec;
     if (!b || !rec) return;
     try {
-      if (b.dataset.impset) {
-        const n = Number(b.dataset.impset);
-        const importance = rec.importance === n && rec.importance_by === "user" ? 0 : n;
-        await this._ws({ type: `${DOMAIN}/set_mark`, recording_id: rec.id, importance });
-        rec.importance = importance || null;
-        rec.importance_by = importance ? "user" : null;
-        for (const r of this._recordings) if (r.id === rec.id) Object.assign(r, { importance: rec.importance, importance_by: rec.importance_by });
-        this._renderImpRow();
-        if (!this._people && !this._hits) this._renderList();
-      } else if (b.id === "archBtn") {
+      if (b.id === "archBtn") {
         const archived = rec.archived !== 1;
         await this._ws({ type: `${DOMAIN}/set_mark`, recording_id: rec.id, archived });
         rec.archived = archived ? 1 : 0;
@@ -1195,6 +1272,7 @@ class HaCallNotePanel extends HTMLElement {
     detailEl.querySelector("#repGo").addEventListener("click", () => this._replaceAll());
     detailEl.querySelector("#memo").addEventListener("change", (ev) => this._saveMemo(ev.target.value));
     detailEl.querySelector("#impRow").addEventListener("click", (ev) => this._onImpRow(ev));
+    detailEl.querySelector("#impRow").addEventListener("change", (ev) => this._onImpChange(ev));
     this._renderImpRow();
     if (rec.audio_deleted_at) detailEl.querySelector(".player").hidden = true;
     detailEl.querySelector(".controls").addEventListener("click", (ev) => {

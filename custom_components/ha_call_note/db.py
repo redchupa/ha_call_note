@@ -73,6 +73,9 @@ _ADDED_COLUMNS = {
         # so nothing puts it away again. NULL = never decided.
         "archived": "INTEGER",
         "audio_deleted_at": "TEXT",  # the owner deleted the audio file; the row stays
+        # JSON {part: points} behind an importance the refine step gave (v0.9.0).
+        "importance_parts": "TEXT",
+        "category_by": "TEXT",  # 'user' when the owner picked the category
         "engine": "TEXT",  # the STT entity that wrote the transcript; NULL before v0.8.0
         # Transcribe again with the current engine: the next piece to redo. The old
         # transcript stays readable and is replaced piece by piece. NULL = not asked.
@@ -91,10 +94,17 @@ _ADDED_COLUMNS = {
 }
 
 MAX_TITLE = 120
-CATEGORIES = ("work", "personal", "family", "service", "delivery", "ad", "spam", "empty", "other")
+CATEGORIES = (
+    "work", "client", "finance", "public", "health", "family", "kids", "personal",
+    "home", "car", "booking", "shopping", "service", "delivery", "memo",
+    "wrong", "ad", "spam", "empty", "other",
+)
+# Importance is 1-100: the sum of these parts, each scored from 0 to its ceiling.
+IMPORTANCE_PARTS = {"money": 25, "promise": 20, "info": 20, "relation": 15, "unique": 10, "density": 10}
+MAX_IMPORTANCE = 100
 # A finished recording with fewer characters than this had nothing said in it.
 EMPTY_CHARS = 8
-AUTO_ARCHIVE_AT = 1  # this importance puts a recording away without asking
+AUTO_ARCHIVE_AT = 15  # this importance or lower puts a recording away without asking
 MAX_SUMMARY = 600
 MAX_TODOS = 10
 MAX_TODO = 200
@@ -155,6 +165,12 @@ class NoteDB:
             for name, sql_type in columns.items():
                 if name not in have:
                     self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
+                    if (table, name) == ("recordings", "importance_parts"):
+                        # Before v0.9.0 importance was 1-5.
+                        self._conn.execute(
+                            "UPDATE recordings SET importance = importance * 20 - 10"
+                            " WHERE importance BETWEEN 1 AND 5"
+                        )
                     if (table, name) == ("segments", "failed"):
                         # Before v0.3.1 a failed piece was stored as an empty line, the
                         # same as real silence. Try every empty line once more: silence
@@ -394,7 +410,8 @@ class NoteDB:
         if chars >= EMPTY_CHARS or failed:
             return False
         cur = self._conn.execute(
-            "UPDATE recordings SET importance = 1, importance_by = 'auto', category = 'empty',"
+            "UPDATE recordings SET importance = 1, importance_by = 'auto', importance_parts = NULL,"
+            " category = CASE WHEN category_by = 'user' THEN category ELSE 'empty' END,"
             " refined_at = COALESCE(refined_at, ?),"
             " archived = CASE WHEN starred = 1 OR archived = 0 THEN archived ELSE 1 END"
             " WHERE id = ? AND importance_by IS NOT 'user'",
@@ -575,11 +592,12 @@ class NoteDB:
         starred: bool = False,
         archived: bool = False,
         min_importance: int | None = None,
+        category: str | None = None,
     ) -> list[dict[str, Any]]:
         """Newest first. Filters: kind, date range, one person, starred, and a word in
         the file name / person / title / summary / memo. Recordings that were put
         away are left out unless archived is set; then only those are listed."""
-        where, args = _filters(kind, date_from, date_to, "", who, starred, archived, min_importance)
+        where, args = _filters(kind, date_from, date_to, "", who, starred, archived, min_importance, category)
         if name and name.strip():
             like = f"%{_like_escape(name.strip())}%"
             columns = ("name", "who", "title", "summary", "note")
@@ -602,7 +620,8 @@ class NoteDB:
             row = self._conn.execute(
                 "SELECT id, path, name, kind, who, started_at, duration, status, progress,"
                 " title, refined_at, refine_passes, summary, todos, starred, note,"
-                " importance, importance_by, category, archived, audio_deleted_at, size"
+                " importance, importance_by, importance_parts, category, category_by, archived,"
+                " audio_deleted_at, size"
                 " FROM recordings WHERE id = ?",
                 (rec_id,),
             ).fetchone()
@@ -619,9 +638,11 @@ class NoteDB:
         note: str | None = None,
         importance: int | None = None,
         archived: bool | None = None,
+        category: str | None = None,
     ) -> bool:
-        """Star a recording, store the owner's memo, set how much it matters (1-5, 0
-        clears) and/or put it away or take it back out. None leaves a value as it is.
+        """Star a recording, store the owner's memo, set how much it matters (1-100, 0
+        clears), pick its category ('' clears) and/or put it away or take it back out.
+        None leaves a value as it is.
 
         What the owner decides here is never changed by the refine step.
         """
@@ -630,8 +651,11 @@ class NoteDB:
             sets.append("starred = ?")
             args.append(1 if starred else None)
         if importance is not None:
-            sets.append("importance = ?, importance_by = ?")
-            args += [importance, "user"] if importance else [None, None]
+            sets.append("importance = ?, importance_by = ?, importance_parts = NULL")
+            args += [max(1, min(MAX_IMPORTANCE, importance)), "user"] if importance else [None, None]
+        if category is not None and (not category or category in CATEGORIES):
+            sets.append("category = ?, category_by = ?")
+            args += [category, "user"] if category else [None, None]
         if archived is not None:
             sets.append("archived = ?")
             args.append(1 if archived else 0)
@@ -682,6 +706,7 @@ class NoteDB:
         starred: bool = False,
         archived: bool = False,
         min_importance: int | None = None,
+        category: str | None = None,
     ) -> list[dict[str, Any]]:
         """Segments whose raw or corrected text contains keyword, ignoring spaces. Newest first.
 
@@ -693,7 +718,7 @@ class NoteDB:
             return []
         match = "({0}text_nospace LIKE ? ESCAPE '\\' OR {0}fixed_nospace LIKE ? ESCAPE '\\')"
         terms = search_terms(keyword)
-        where, args = _filters(kind, date_from, date_to, "r.", who, starred, archived, min_importance)
+        where, args = _filters(kind, date_from, date_to, "r.", who, starred, archived, min_importance, category)
         if len(terms) <= 1:
             like = f"%{_like_escape(needle)}%"
             where.insert(0, match.format("s."))
@@ -773,11 +798,12 @@ class NoteDB:
         todos: list[str] | None = None,
         importance: int | None = None,
         category: str | None = None,
+        parts: dict[str, int] | None = None,
     ) -> int | None:
         """Store the title and corrected segment texts. Raw text is never changed.
 
-        importance (1-5) says how much the recording is worth keeping. The lowest
-        one puts the recording away, unless the owner starred it, set the importance
+        importance (1-100) says how much the recording is worth keeping; with parts
+        it is their sum. AUTO_ARCHIVE_AT or lower puts the recording away, unless the owner starred it, set the importance
         himself or took it back out before.
 
         A fix equal to the raw text (or empty) clears the correction. A fix of None hides
@@ -828,7 +854,7 @@ class NoteDB:
                     rec_id,
                 ),
             )
-            self._score(rec_id, importance, category)
+            self._score(rec_id, importance, category, parts)
             count = self._conn.execute(
                 "SELECT COUNT(*) FROM segments WHERE recording_id = ? AND text_fixed IS NOT NULL",
                 (rec_id,),
@@ -836,17 +862,34 @@ class NoteDB:
             self._conn.commit()
         return int(count)
 
-    def _score(self, rec_id: int, importance: int | None, category: str | None) -> None:
+    def _score(
+        self,
+        rec_id: int,
+        importance: int | None,
+        category: str | None,
+        parts: dict[str, int] | None = None,
+    ) -> None:
         """Caller holds the lock and commits."""
         if category in CATEGORIES:
-            self._conn.execute("UPDATE recordings SET category = ? WHERE id = ?", (category, rec_id))
+            self._conn.execute(
+                "UPDATE recordings SET category = ?, category_by = 'claude'"
+                " WHERE id = ? AND category_by IS NOT 'user'",
+                (category, rec_id),
+            )
+        clean = {
+            key: max(0, min(top, int(parts[key])))
+            for key, top in IMPORTANCE_PARTS.items()
+            if parts and key in parts
+        }
+        if clean:
+            importance = sum(clean.values())
         if importance is None:
             return
-        importance = max(1, min(5, int(importance)))
+        importance = max(1, min(MAX_IMPORTANCE, int(importance)))
         self._conn.execute(
-            "UPDATE recordings SET importance = ?, importance_by = 'claude'"
+            "UPDATE recordings SET importance = ?, importance_by = 'claude', importance_parts = ?"
             " WHERE id = ? AND importance_by IS NOT 'user'",
-            (importance, rec_id),
+            (importance, json.dumps(clean) if clean else None, rec_id),
         )
         self._conn.execute(
             "UPDATE recordings SET archived = 1 WHERE id = ? AND importance <= ?"
@@ -854,12 +897,29 @@ class NoteDB:
             (rec_id, AUTO_ARCHIVE_AT),
         )
 
-    def set_importance(self, rec_id: int, importance: int, category: str | None = None) -> bool:
+    def category_counts(self, archived: bool = False) -> list[dict[str, Any]]:
+        """How many recordings each category holds, for the panel's filter."""
+        cond = "archived = 1" if archived else "archived IS NOT 1"
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT category, COUNT(*) AS n FROM recordings WHERE category IS NOT NULL AND {cond}"
+                " GROUP BY category"
+            ).fetchall()
+        counts = {row["category"]: row["n"] for row in rows}
+        return [{"category": c, "count": counts[c]} for c in CATEGORIES if c in counts]
+
+    def set_importance(
+        self,
+        rec_id: int,
+        importance: int | None,
+        category: str | None = None,
+        parts: dict[str, int] | None = None,
+    ) -> bool:
         """The refine step's verdict on a recording that already has its title."""
         with self._lock:
             if not self._conn.execute("SELECT 1 FROM recordings WHERE id = ?", (rec_id,)).fetchone():
                 return False
-            self._score(rec_id, importance, category)
+            self._score(rec_id, importance, category, parts)
             self._conn.commit()
         return True
 
@@ -1065,6 +1125,7 @@ def _filters(
     starred: bool = False,
     archived: bool = False,
     min_importance: int | None = None,
+    category: str | None = None,
 ) -> tuple[list[str], list[Any]]:
     """WHERE parts: kind, inclusive local date range on started_at, one person, starred,
     put away or not, and a lowest importance (recordings without one do not match)."""
@@ -1074,6 +1135,9 @@ def _filters(
     if min_importance:
         where.append(f"{prefix}importance >= ?")
         args.append(min_importance)
+    if category:
+        where.append(f"{prefix}category = ?")
+        args.append(category)
     if kind:
         where.append(f"{prefix}kind = ?")
         args.append(kind)

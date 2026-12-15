@@ -666,7 +666,7 @@ def test_importance_puts_worthless_recordings_away(store):
     starred = _done(store, "/m/c.m4a", "call", None, datetime(2026, 5, 3), ["보험 광고 전화입니다"])
     store.set_mark(starred, starred=True)
     store.set_refined(ad, "대출 광고", [], importance=1, category="ad")
-    store.set_refined(work, "견적 일정", [], importance=4, category="work")
+    store.set_refined(work, "견적 일정", [], importance=70, category="work")
     store.set_refined(starred, "보험 광고", [], importance=1, category="ad")
     ids = lambda rows: [r["id"] for r in rows]  # noqa: E731
 
@@ -675,7 +675,7 @@ def test_importance_puts_worthless_recordings_away(store):
     assert ids(store.list_recordings(archived=True)) == [ad]
     assert store.search("대출") == []
     assert [h["recording_id"] for h in store.search("대출", archived=True)] == [ad]
-    assert ids(store.list_recordings(min_importance=4)) == [work]
+    assert ids(store.list_recordings(min_importance=60)) == [work]
     assert store.stats()["archived"] == 1
 
     # Taken back out by the owner: refining again does not put it away a second time.
@@ -683,10 +683,10 @@ def test_importance_puts_worthless_recordings_away(store):
     store.set_refined(ad, "대출 광고", [], importance=1, category="ad")
     assert ad in ids(store.list_recordings())
     # The owner's own importance wins over the refine step's.
-    store.set_mark(work, importance=5)
-    store.set_refined(work, "견적 일정", [], importance=2)
+    store.set_mark(work, importance=90)
+    store.set_refined(work, "견적 일정", [], importance=30)
     rec = store.get_recording(work)
-    assert (rec["importance"], rec["importance_by"], rec["category"]) == (5, "user", "work")
+    assert (rec["importance"], rec["importance_by"], rec["category"]) == (90, "user", "work")
     store.set_mark(work, archived=True)
     assert work not in ids(store.list_recordings())
 
@@ -718,7 +718,7 @@ def test_unscored_queue_and_score(store):
     assert store.refine_queue()["remaining"] == 0
     queue = store.refine_queue(unscored=True)
     assert queue["remaining"] == 1 and queue["recordings"][0]["summary"] == "문 앞에 두고 갔다."
-    assert store.set_importance(old, 2, "delivery")
+    assert store.set_importance(old, 30, "delivery")
     assert store.refine_queue(unscored=True)["remaining"] == 0
     assert store.get_recording(old)["category"] == "delivery"
     assert not store.set_importance(9999, 3)
@@ -781,3 +781,50 @@ def test_transcribe_again_keeps_owner_work(store, monkeypatch):
     assert lines[1]["text_fixed"] == "직접 고친 줄"  # what the owner typed stays
     assert store.next_redo() is None and store.mark_redo("stt.new", False) == 0
     assert [r["id"] for r in store.refine_queue()["recordings"]] == [silent, old]
+
+
+def test_importance_is_a_sum_of_parts_and_categories_filter(store):
+    a = _done(store, "/m/a.m4a", "call", "홍길동", datetime(2026, 5, 1), ["계약금은 월요일에 보내기로 했습니다"])
+    b = _done(store, "/m/b.m4a", "call", None, datetime(2026, 5, 2), ["진료 예약 시간 확인 전화입니다"])
+    c = _done(store, "/m/c.m4a", "call", None, datetime(2026, 5, 3), ["무료 상담 이벤트 안내입니다"])
+    parts = {"money": 22, "promise": 15, "info": 12, "relation": 99, "unique": 5, "bogus": 50}
+    store.set_refined(a, "계약금 일정", [], importance=3, category="client", parts=parts)
+    store.set_refined(b, "진료 예약", [], importance=40, category="health")
+    store.set_refined(c, "이벤트 광고", [], parts={"density": 4}, category="ad")
+    ids = lambda rows: [r["id"] for r in rows]  # noqa: E731
+
+    rec = store.get_recording(a)
+    # The sum wins over the number sent along; a part cannot go over its ceiling.
+    assert rec["importance"] == 22 + 15 + 12 + 15 + 5
+    assert json.loads(rec["importance_parts"])["relation"] == 15
+    assert store.get_recording(c)["archived"] == 1  # 4 points: put away
+    assert ids(store.list_recordings(min_importance=41)) == [a]
+    assert ids(store.list_recordings(category="health")) == [b]
+    assert [h["recording_id"] for h in store.search("예약", category="health")] == [b]
+    assert store.search("예약", category="client") == []
+    assert store.category_counts() == [{"category": "client", "count": 1}, {"category": "health", "count": 1}]
+    assert store.category_counts(archived=True) == [{"category": "ad", "count": 1}]
+
+    # What the owner picks stays when the refine step runs again.
+    store.set_mark(b, category="public", importance=55)
+    store.set_refined(b, "진료 예약", [], importance=10, category="health", parts={"info": 3})
+    rec = store.get_recording(b)
+    assert (rec["category"], rec["category_by"], rec["importance"], rec["importance_parts"]) == ("public", "user", 55, None)
+    store.set_mark(b, category="")
+    assert store.get_recording(b)["category"] is None
+
+
+def test_old_five_point_importance_is_converted(tmp_path):
+    path = str(tmp_path / "notes.db")
+    store = db_mod.NoteDB(path)
+    rid = store.add_recording("/m/a.m4a", "a.m4a", 1, "call", None, datetime(2026, 5, 1))
+    store._conn.execute("UPDATE recordings SET importance = 4 WHERE id = ?", (rid,))
+    store._conn.execute("ALTER TABLE recordings DROP COLUMN importance_parts")
+    store._conn.commit()
+    store.close()
+    store = db_mod.NoteDB(path)
+    assert store.get_recording(rid)["importance"] == 70
+    store.close()
+    store = db_mod.NoteDB(path)  # converted once only
+    assert store.get_recording(rid)["importance"] == 70
+    store.close()

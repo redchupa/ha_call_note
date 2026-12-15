@@ -109,7 +109,12 @@ def source_path(rec_id: int) -> Path:
     return WORK_DIR / f"recording_{rec_id}.txt"
 
 
-CATEGORIES = ("work", "personal", "family", "service", "delivery", "ad", "spam", "empty", "other")
+CATEGORIES = (
+    "work", "client", "finance", "public", "health", "family", "kids", "personal",
+    "home", "car", "booking", "shopping", "service", "delivery", "memo",
+    "wrong", "ad", "spam", "empty", "other",
+)
+IMPORTANCE_PARTS = {"money": 25, "promise": 20, "info": 20, "relation": 15, "unique": 10, "density": 10}
 
 
 async def cmd_queue(ha: HomeAssistant, args: argparse.Namespace) -> None:
@@ -185,8 +190,14 @@ def read_answer(path: Path) -> dict[str, Any]:
     todos = [t for t in todos if t][:MAX_TODOS]
     if todos:
         answer["todos"] = todos
-    if data.get("importance") is not None:
-        answer["importance"] = max(1, min(5, int(data["importance"])))
+    parts = data.get("importance_parts")
+    if isinstance(parts, dict):
+        clean = {k: max(0, min(top, int(parts[k]))) for k, top in IMPORTANCE_PARTS.items() if k in parts}
+        if clean:
+            answer["importance_parts"] = clean
+            answer["importance"] = max(1, sum(clean.values()))
+    if "importance" not in answer and data.get("importance") is not None:
+        answer["importance"] = max(1, min(100, int(data["importance"])))
     if data.get("category") in CATEGORIES:
         answer["category"] = data["category"]
     return answer
@@ -237,7 +248,7 @@ async def main() -> None:
     p.add_argument("--unscored", action="store_true", help="recordings with a title but no importance")
     p = sub.add_parser("score", help="set only the importance of a recording that has its title")
     p.add_argument("id", type=int)
-    p.add_argument("importance", type=int, choices=range(1, 6))
+    p.add_argument("importance", type=int, choices=range(1, 101), metavar="1-100")
     p.add_argument("category", nargs="?", choices=CATEGORIES)
     p = sub.add_parser("source")
     p.add_argument("id", type=int)

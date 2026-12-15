@@ -53,11 +53,13 @@
 
 다시 볼 필요가 없는 녹음(광고·스팸·잘못 걸린 전화·아무 말도 없는 녹음)이 목록을 채우지 않게 합니다.
 
-- **중요도 1~5**: Claude로 다듬을 때 녹음마다 중요도와 종류(업무·가족·고객센터·택배·광고·스팸 등)를 함께 매깁니다. 목록에 점 다섯 개로 보이고, "중요" 버튼으로 4 이상만 볼 수 있습니다. 녹음을 열어 숫자를 눌러 직접 바꿀 수 있고, 직접 정한 값은 다시 바뀌지 않습니다.
-- **정리함**: 중요도 1을 받은 녹음과 아무 말도 없는 녹음은 자동으로 정리함에 들어가 목록과 검색에서 빠집니다. 파일은 그대로 있고, "정리함" 버튼으로 보고 다시 꺼낼 수 있습니다. 별표한 녹음과 한 번 꺼낸 녹음은 자동으로 들어가지 않습니다.
+- **중요도 100점**: Claude로 다듬을 때 녹음마다 여섯 항목(돈·계약 25, 약속·기한 20, 다시 찾을 정보 20, 상대의 중요도 15, 다시 구하기 어려움 10, 내용의 양 10)을 따로 채점해 더합니다. 목록에 점수가 보이고, 녹음을 열면 항목별 점수가 보입니다. 점수를 직접 고쳐 쓸 수 있고, 직접 정한 값은 다시 바뀌지 않습니다.
+- **중요도 필터**: 검색창 아래에서 "90점 이상"부터 "10점 이상"까지 골라 그 점수 이상만 봅니다. 내용 검색에도 같이 적용됩니다.
+- **종류(카테고리)**: 업무, 거래처·영업, 금융·보험, 관공서·행정, 병원·건강, 가족, 육아·학교, 지인, 집·부동산·수리, 차량, 예약·방문, 쇼핑·구매, 고객센터·AS, 택배·배달, 메모·아이디어, 잘못 걸린 전화, 광고, 스팸, 내용 없음, 기타 가운데 하나가 붙습니다. "종류" 선택 상자에서 골라 그 종류만 보고 검색할 수 있고(종류마다 몇 건인지 표시), 녹음을 열어 직접 바꿀 수 있습니다.
+- **정리함**: 15점 이하를 받은 녹음과 아무 말도 없는 녹음은 자동으로 정리함에 들어가 목록과 검색에서 빠집니다. 파일은 그대로 있고, "정리함" 버튼으로 보고 다시 꺼낼 수 있습니다. 별표한 녹음과 한 번 꺼낸 녹음은 자동으로 들어가지 않습니다.
 - **음성 파일 삭제**: 녹음을 열어 "음성 파일 삭제"를 누르면 음성만 지우고 대본을 남길지, 대본까지 지울지 고릅니다. 정리함에서는 "정리함의 음성 파일 모두 삭제"로 한 번에 지울 수 있고, 지우기 전에 몇 개·얼마나 되는지 보여 줍니다. 녹음 폴더가 읽기 전용이면 지워지지 않습니다. 동기화 앱이 같은 파일을 다시 올리면 다음 확인 때 다시 지웁니다.
 
-Importance (1-5) and a category come from the refine step; the lowest importance and silent recordings are put away (out of the list and the search, files untouched). Audio files are deleted only when you press the delete button.
+Importance (1-100, the sum of six scored parts) and one of 20 categories come from the refine step, and both can be used as filters; recordings scoring 15 or lower and silent recordings are put away (out of the list and the search, files untouched). Audio files are deleted only when you press the delete button.
 
 ## 엔진을 바꾼 뒤 다시 받아쓰기
 
