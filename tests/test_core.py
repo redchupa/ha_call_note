@@ -804,8 +804,11 @@ def test_importance_is_a_sum_of_parts_and_categories_filter(store):
     assert ids(store.list_recordings(category="health")) == [b]
     assert [h["recording_id"] for h in store.search("예약", category="health")] == [b]
     assert store.search("예약", category="client") == []
-    assert store.category_counts() == [{"category": "client", "count": 1}, {"category": "health", "count": 1}]
-    assert store.category_counts(archived=True) == [{"category": "ad", "count": 1}]
+    assert store.category_counts() == [
+        {"category": "client", "count": 1, "subs": []},
+        {"category": "health", "count": 1, "subs": []},
+    ]
+    assert store.category_counts(archived=True) == [{"category": "ad", "count": 1, "subs": []}]
 
     # What the owner picks stays when the refine step runs again.
     store.set_mark(b, category="public", importance=55)
@@ -1154,6 +1157,13 @@ def test_embed_queue_and_vector_search(store, tmp_path):
     rows = store.recordings_by_id([h["recording_id"] for h in hits], kind="call")
     assert list(rows) == [a]
     assert vectors.search([1.0, 0.0]) == []  # a vector of another size matches nothing
+    near = vectors.nearest([0.9, 0.1, 0.0], 10)
+    assert [(h["recording_id"], h["idx"]) for h in near] == [(a, 0), (b, 0)]
+    assert vectors.nearest([1.0, 0.0], 10) == []
+    chunks = [{"idx": None, "text": "이사 준비"}, {"idx": 0, "text": "이사 날 짜 정함"}, {"idx": 9, "text": "저녁"}]
+    assert [c["idx"] for c in semantic.pick_chunks(chunks, ["이사", "날짜"])] == [0, None]
+    assert semantic.pick_chunks(chunks, ["우주선"]) == []
+    assert [semantic.strength(v) for v in (0.5, 0.1, 0.01)] == ["high", "mid", "low"]
     # A new title makes the vectors old; another model makes all of them old.
     store.set_refined(a, "이사", [])
     store._conn.execute("UPDATE recordings SET embedded_at = '2000-01-01T00:00:00' WHERE id = ?", (a,))
@@ -1162,3 +1172,107 @@ def test_embed_queue_and_vector_search(store, tmp_path):
     store.reset_embedded()
     assert len(store.embed_queue("m1")) == 2
     vectors.close()
+
+
+def test_finer_kinds_follow_their_category(store):
+    """A finer kind decides the category, is filtered on its own, and what the
+    owner picked is not changed by the refine step."""
+    a = _done(store, "/m/a.m4a", "call", "도매처", datetime(2026, 12, 1, 10), ["재고 있는지 여쭤보려고요"])
+    b = _done(store, "/m/b.m4a", "call", "손님", datetime(2026, 12, 2, 10), ["재고 있는지 여쭤보려고요"])
+    store.set_refined(a, "원단 재고 문의", [], importance=50, subcategory="store.supplier")
+    store.set_refined(b, "손님 재고 문의", [], importance=50, category="shopping", subcategory="store.cust_stock")
+    assert (store.get_recording(a)["category"], store.get_recording(a)["subcategory"]) == ("store", "store.supplier")
+    assert store.get_recording(b)["category"] == "store"  # the finer kind wins over a category that does not fit
+    assert [r["id"] for r in store.list_recordings(category="store")] == [b, a]
+    assert [r["id"] for r in store.list_recordings(category="store.supplier")] == [a]
+    assert [h["recording_id"] for h in store.search("재고", category="store.cust_stock")] == [b]
+    assert store.category_counts() == [{
+        "category": "store", "count": 2,
+        "subs": [{"subcategory": "store.supplier", "count": 1}, {"subcategory": "store.cust_stock", "count": 1}],
+    }]
+    # Scoring again with the category only keeps a finer kind that belongs to it ...
+    store.set_importance(a, 60, "store")
+    assert store.get_recording(a)["subcategory"] == "store.supplier"
+    # ... and drops one that does not.
+    store.set_importance(a, 60, "client")
+    assert (store.get_recording(a)["category"], store.get_recording(a)["subcategory"]) == ("client", None)
+    # The owner picks a finer kind in the panel: the refine step leaves it alone.
+    store.set_mark(b, category="community.rep")
+    store.set_refined(b, "손님 재고 문의", [], subcategory="store.cust_stock")
+    rec = store.get_recording(b)
+    assert (rec["category"], rec["subcategory"], rec["category_by"]) == ("community", "community.rep", "user")
+    store.set_mark(b, category="home")
+    assert (store.get_recording(b)["category"], store.get_recording(b)["subcategory"]) == ("home", None)
+    assert all(sub.split(".")[0] in db_mod.CATEGORIES for sub in db_mod.SUBCATEGORIES)
+    assert [c["category"] for c in db_mod.taxonomy()] == list(db_mod.CATEGORIES)
+
+
+def test_who_called_is_guessed_then_decided(store):
+    guess = db_mod.guess_direction
+    # The one who answers speaks first; the caller says why they call.
+    assert guess(["[them] 여보세요", "[me] 네 안녕하세요 지난번에 주문한 원단 때문에 전화드렸는데요"]) == "out"
+    assert guess(["[me] 네 여보세요", "[them] 안녕하세요 택배 기사인데요 문 앞에 두고 갈게요"]) == "in"
+    assert guess(["[them] 감사합니다 고객센터입니다", "[me] 네 수고하십니다"]) == "out"
+    # A greeting too short to tell the voice: the first one with something to say called.
+    assert guess(["여보세요", "[them] 안녕하세요 재고 있는지 여쭤보려고 전화드렸어요"]) == "in"
+    assert guess(["여보세요\n[me] 어 나야 오늘 저녁에 시간 되는지 물어보려고"]) == "out"
+    assert guess(["여보세요", "네 말씀하세요"]) is None  # no speaker marks
+    assert guess([]) is None
+
+    opening = ["[me] 네 여보세요", "[them] 안녕하세요 택배 기사인데요 문 앞에 두고 갈게요"]
+    rec = _done(store, "/m/c.m4a", "call", "기사", datetime(2026, 12, 3, 10), opening)
+    memo = _done(store, "/m/v.m4a", "voice", None, datetime(2026, 12, 3, 11), opening)
+    got = store.get_recording(rec)
+    assert (got["direction"], got["direction_by"]) == ("in", "guess")
+    assert store.get_recording(memo)["direction"] is None  # only calls
+    assert [r["id"] for r in store.list_recordings(direction="in")] == [rec]
+    assert store.list_recordings(direction="out") == []
+    # The refine step read the call and says otherwise.
+    store.set_refined(rec, "택배 배송 안내", [], direction="out")
+    got = store.get_recording(rec)
+    assert (got["direction"], got["direction_by"]) == ("out", "claude")
+    # The owner corrects it: nothing changes it after that.
+    store.set_mark(rec, direction="in")
+    store.set_refined(rec, "택배 배송 안내", [], direction="out")
+    store.set_importance(rec, None, direction="out")
+    got = store.get_recording(rec)
+    assert (got["direction"], got["direction_by"]) == ("in", "user")
+    store.set_mark(rec, direction="")
+    got = store.get_recording(rec)
+    assert (got["direction"], got["direction_by"]) == (None, "user")
+    # A recording refined without a finer kind waits to be classified, with its first lines.
+    other = _done(store, "/m/d.m4a", "call", "손님", datetime(2026, 12, 4, 10), ["재고 있나요"])
+    store.set_refined(other, "재고 문의", [], importance=40, category="store")
+    # So does a call whose direction is still only a guess.
+    guessed = _done(store, "/m/e.m4a", "call", "기사", datetime(2026, 12, 5, 10), opening)
+    store.set_refined(guessed, "택배 안내", [], importance=30, subcategory="delivery.courier")
+    queue = store.classify_queue()
+    assert [q["id"] for q in queue] == [guessed, other]  # the owner-decided one is left alone
+    assert queue[1]["opening"] == "재고 있나요"
+    store.set_importance(other, None, subcategory="store.cust_stock", direction="in")
+    store.set_importance(guessed, None, direction="in")
+    assert store.classify_queue() == []
+
+
+def test_meaning_search_words_and_candidates(store):
+    assert db_mod.meaning_words("택배가 안 와서 문의한 전화") == ["택배", "와서", "문의"]
+    assert db_mod.meaning_words("이사 날짜를 정한 통화") == ["이사", "날짜", "정한"]
+    assert db_mod.meaning_words("그 통화") == []
+    assert db_mod.meaning_query("이사 날짜를 정한 통화") == "이사 날짜를 정한"
+    assert db_mod.meaning_query("  보험료   얘기 ") == "보험료"
+    assert db_mod.meaning_query("통화") == "통화"  # nothing would be left
+
+    texts = {"a": "다음 달 이사 날짜는 십오일로 정했어요", "b": "이사님 보고서는 내일 드릴게요", "c": "저녁은 김치찌개 먹었어"}
+    ids = {}
+    for n, (key, text) in enumerate(texts.items()):
+        ids[key] = _done(store, f"/m/{key}.m4a", "call", key, datetime(2026, 12, 1 + n, 10), ["[me] " + text])
+    store.set_refined(ids["c"], "이사 준비 얘기", [], summary="짐 싸는 날짜를 의논했다")
+    found = store.word_candidates(["이사", "날짜"])
+    # 'a' says both words in a line; 'c' has them in its title and summary; 'b' has one.
+    assert [f["recording_id"] for f in found][:2] == [ids["c"], ids["a"]] or [f["recording_id"] for f in found][:2] == [ids["a"], ids["c"]]
+    assert found[-1]["recording_id"] == ids["b"] and found[-1]["words"] == ["이사"]
+    assert store.word_candidates(["우주선"]) == []
+    chunks = store.chunks_for([ids["a"], ids["c"], 999])
+    assert set(chunks) == {ids["a"], ids["c"]}
+    assert chunks[ids["c"]][0]["idx"] is None and "이사 준비" in chunks[ids["c"]][0]["text"]
+    assert "[me]" not in chunks[ids["a"]][0]["text"]  # speaker marks are not searched

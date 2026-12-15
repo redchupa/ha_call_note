@@ -10,6 +10,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 import difflib
 import json
+import math
 import os
 import re
 import shutil
@@ -100,6 +101,11 @@ _ADDED_COLUMNS = {
         "notified_at": "TEXT",  # the owner was told about this important recording
         "embedded_at": "TEXT",  # meaning-search vectors were made then ...
         "embedded_model": "TEXT",  # ... with this model
+        "subcategory": "TEXT",  # one of SUBCATEGORIES ('category.kind'), or NULL
+        # Who called: 'out' (the owner did) or 'in'. direction_by says who decided:
+        # 'guess' (from the first lines), 'claude' (refine step) or 'user'.
+        "direction": "TEXT",
+        "direction_by": "TEXT",
     },
     "segments": {
         "text_fixed": "TEXT",  # corrected text; NULL when the raw text was kept
@@ -121,11 +127,89 @@ IMPORTANT_FLOOR = 76  # the least importance of a recording under an 'important'
 RULES = ("archive", "important")
 CHUNK_CHARS = 600  # one meaning-search vector covers about this much text
 MAX_CHUNKS = 12
-CATEGORIES = (
-    "work", "client", "finance", "public", "health", "family", "kids", "personal",
-    "home", "car", "booking", "shopping", "service", "delivery", "memo",
-    "wrong", "ad", "spam", "empty", "other",
-)
+# Categories and their finer kinds: {category: (label, {kind: label})}. A finer
+# kind is stored as 'category.kind'. The labels are what the panel and the
+# refine step show; the codes are what is stored.
+TAXONOMY: dict[str, tuple[str, dict[str, str]]] = {
+    "work": ("업무", {
+        "meeting": "회의·일정 조율", "report": "보고·지시", "coworker": "동료 협의", "partner": "협력사·외주",
+        "hr": "인사·채용·근태", "job": "구직·면접",
+    }),
+    "client": ("거래처·영업", {
+        "order": "주문·발주", "quote": "견적·단가", "payment": "대금·정산·세금계산서", "claim": "불량·클레임",
+        "sales": "영업·제안",
+    }),
+    "store": ("내 가게·쇼핑몰", {
+        "supplier": "도매처·공급처에 문의", "restock": "사입·입고·발주", "cust_stock": "고객의 재고·상품 문의",
+        "cust_order": "고객의 주문·결제 문의", "cust_delivery": "고객의 배송 문의", "cust_return": "고객의 교환·환불·반품",
+        "cust_claim": "고객 불만·항의", "platform": "오픈마켓·플랫폼·광고 대행", "logistics": "택배사·물류",
+        "tax": "세무·정산",
+    }),
+    "finance": ("금융·보험", {
+        "bank": "은행·계좌·이체", "card": "카드", "loan": "대출", "insurance": "보험 가입·청구", "invest": "투자·증권",
+        "tax": "세금·연말정산", "collect": "미납·독촉",
+    }),
+    "public": ("관공서·행정", {
+        "office": "주민센터·구청·민원", "tax": "세무서·국세", "legal": "경찰·법원·법률", "welfare": "복지·지원금",
+        "utility": "전기·수도·가스",
+    }),
+    "health": ("병원·건강", {
+        "appointment": "진료 예약·변경", "result": "검사·진료 결과", "pharmacy": "약·처방", "checkup": "건강검진",
+        "bill": "병원비·서류",
+    }),
+    "family": ("가족", {
+        "spouse": "배우자", "parents": "부모님", "sibling": "형제자매", "relatives": "친척", "event": "경조사·명절",
+    }),
+    "kids": ("육아·학교", {
+        "daycare": "어린이집·유치원", "school": "학교·선생님", "academy": "학원·방과후", "care": "돌봄·시터",
+        "health": "아이 건강", "parents": "학부모 모임",
+    }),
+    "personal": ("지인", {
+        "friend": "친구·안부", "meet": "약속·모임", "favor": "부탁·도움", "money": "돈 거래", "event": "경조사",
+    }),
+    "home": ("집·부동산·수리", {
+        "realtor": "부동산 중개", "contract": "매매·전월세 계약", "move": "이사", "repair": "수리·시공",
+        "interior": "인테리어", "landlord": "집주인·세입자",
+    }),
+    "community": ("아파트·단체", {
+        "rep": "동대표·입주자대표회의", "office": "관리사무소", "resident": "입주민 민원·문의", "vendor": "공사·용역 업체",
+        "meeting": "회의·안건·투표", "club": "동호회·모임·종교",
+    }),
+    "car": ("차량", {
+        "repair": "정비·수리", "accident": "사고·보험 처리", "trade": "구매·판매", "parking": "주차·견인",
+        "rental": "렌트·대리운전",
+    }),
+    "booking": ("예약·방문", {
+        "restaurant": "식당", "beauty": "미용·뷰티", "travel": "여행·숙박", "visit": "방문 일정", "lesson": "수업·레슨",
+    }),
+    "shopping": ("쇼핑·구매", {
+        "inquiry": "상품·재고 문의 (내가 구매자)", "order": "주문·결제", "return": "교환·환불", "used": "중고 거래",
+        "price": "가격·견적",
+    }),
+    "service": ("고객센터·AS", {
+        "telecom": "통신사", "internet": "인터넷·TV", "appliance": "가전·AS", "app": "온라인 서비스",
+        "complaint": "불만 접수",
+    }),
+    "delivery": ("택배·배달", {
+        "courier": "택배 기사", "food": "배달 음식", "quick": "퀵·화물", "missing": "분실·지연",
+    }),
+    "memo": ("메모·아이디어", {
+        "idea": "아이디어", "todo": "할 일 메모", "lecture": "강의·회의 녹음", "diary": "일기·생각",
+    }),
+    "wrong": ("잘못 걸린 전화", {}),
+    "ad": ("광고", {
+        "loan": "대출 권유", "telecom": "통신·인터넷 권유", "insurance": "보험 권유", "invest": "투자·부동산 권유",
+        "survey": "설문·여론조사",
+    }),
+    "spam": ("스팸", {"phishing": "보이스피싱 의심", "robo": "자동 음성"}),
+    "empty": ("내용 없음", {}),
+    "other": ("기타", {}),
+}
+CATEGORIES = tuple(TAXONOMY)
+SUBCATEGORIES = tuple(f"{cat}.{kind}" for cat, (_label, kinds) in TAXONOMY.items() for kind in kinds)
+CATEGORY_FILTERS = CATEGORIES + SUBCATEGORIES  # what the panel may filter on
+# Who made the call: 'out' = the owner called, 'in' = the owner was called.
+DIRECTIONS = ("out", "in")
 # Importance is 1-100: the sum of these parts, each scored from 0 to its ceiling.
 IMPORTANCE_PARTS = {"money": 25, "promise": 20, "info": 20, "relation": 15, "unique": 10, "density": 10}
 MAX_IMPORTANCE = 100
@@ -156,6 +240,63 @@ KEEP_BEFORE_REDO = "notes-keep-before-redo.db"
 # An engine that can tell voices apart starts each turn with one of these marks.
 _SPEAKER = re.compile(r"(?:^|\s+)\[(me|them)\][ \t]*")
 _NUMBER_LIKE = re.compile(r"^[\d\s()+\-]{7,}$")
+
+
+# How a call is usually answered: the one who picks up speaks first.
+_ANSWERING = re.compile(r"^(네|예|어|응)?(여보세요|감사합니다|안녕하십니까|전화받았습니다)")
+_TURN = re.compile(r"^\[(me|them)\]\s*(.*)$")
+
+
+def guess_direction(texts: list[str]) -> str | None:
+    """Who called, from the first lines of a call with speaker marks. A guess:
+    the one who answers speaks first and briefly; the caller is the first to
+    say more than a greeting. None when the opening does not tell."""
+    turns: list[tuple[str | None, str]] = []
+    for text in texts:
+        for line in (text or "").split("\n"):
+            match = _TURN.match(line.strip())
+            label, body = (match.group(1), match.group(2)) if match else (None, line.strip())
+            body = squash(body)
+            if not body:
+                continue
+            if turns and (label is None or label == turns[-1][0]):
+                turns[-1] = (turns[-1][0], turns[-1][1] + body)
+            else:
+                turns.append((label, body))
+        if len(turns) >= 8:
+            break
+    if not any(label for label, _ in turns):
+        return None
+    for label, body in turns[:2]:  # the one who answered
+        if label and _ANSWERING.match(body) and len(body) <= 30:
+            return "in" if label == "me" else "out"
+    first_label, first_body = turns[0]
+    if first_label and len(first_body) <= 6 and len(turns) > 1 and turns[1][0] not in (None, first_label):
+        return "in" if first_label == "me" else "out"
+    for label, body in turns[:6]:  # the first one with something to say called
+        if label and len(body) >= 10:
+            return "out" if label == "me" else "in"
+    return None
+
+
+def taxonomy() -> list[dict[str, Any]]:
+    """The categories with their finer kinds, for the panel and the refine step."""
+    return [
+        {
+            "category": cat, "label": label,
+            "subs": [{"subcategory": f"{cat}.{kind}", "label": name} for kind, name in kinds.items()],
+        }
+        for cat, (label, kinds) in TAXONOMY.items()
+    ]
+
+
+def _split_category(value: str | None) -> tuple[str | None, str | None]:
+    """'store.supplier' -> ('store', 'store.supplier'); 'store' -> ('store', None)."""
+    if value in SUBCATEGORIES:
+        return value.split(".", 1)[0], value
+    if value in CATEGORIES:
+        return value, None
+    return None, None
 
 
 def speaker_lines(text: str) -> str:
@@ -255,6 +396,44 @@ def search_terms(keyword: str) -> list[str]:
     return terms if len(terms) >= 2 else []
 
 
+# Words in a question that say "a call about ..." and nothing about the subject.
+_MEANING_FILLER = frozenset(
+    "통화 전화 녹음 얘기 이야기 대화 내용 관련 관련된 대한 대해 것 건 때 말 말한 한 했던 하는 있는 있었던"
+    " 어떤 무슨 그 그때 찾아줘 찾아 알려줘".split()
+)
+# Endings taken off a word before it is looked up, longest first.
+_MEANING_ENDINGS = tuple(sorted(
+    "으로부터 에게서 한테서 에서 에게 한테 으로 까지 부터 처럼 이랑 하고 했던 하는 하기 해서 했다 했어"
+    " 을 를 이 가 은 는 에 의 로 와 과 도 만 랑 한 함 된".split(),
+    key=len, reverse=True,
+))
+MAX_MEANING_WORDS = 6
+
+
+def meaning_words(query: str) -> list[str]:
+    """The words of a question worth looking up as they are:
+    '택배가 안 와서 문의한 전화' -> ['택배', '와서', '문의']."""
+    words: list[str] = []
+    for token in re.findall(r"[0-9A-Za-z가-힣]+", query):
+        if token in _MEANING_FILLER:
+            continue
+        for ending in _MEANING_ENDINGS:
+            if token.endswith(ending) and len(token) - len(ending) >= 2:
+                token = token[: -len(ending)]
+                break
+        if len(token) >= 2 and token not in _MEANING_FILLER and token not in words:
+            words.append(token)
+    return words[:MAX_MEANING_WORDS]
+
+
+def meaning_query(query: str) -> str:
+    """The question without a closing '... 통화' / '... 얘기': those words pull
+    the score of every recording down, since none of them says it is a call."""
+    text = " ".join(query.split())
+    cut = re.sub(r"\s*(통화|전화|녹음|얘기|이야기|대화|내용|건|것)(들)?\s*$", "", text)
+    return cut or text
+
+
 def _like_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -306,6 +485,11 @@ class NoteDB:
                             "UPDATE recordings SET speakers = 1 WHERE id IN (SELECT recording_id"
                             " FROM segments WHERE text LIKE '[me]%' OR text LIKE '[them]%')"
                         )
+                    if (table, name) == ("recordings", "direction_by"):
+                        for row in self._conn.execute(
+                            "SELECT id FROM recordings WHERE kind = 'call' AND speakers = 1"
+                        ).fetchall():
+                            self._guess_direction(row["id"])
                     if (table, name) == ("recordings", "archived_at"):
                         # The count-down for emptying the put-away box starts now.
                         self._conn.execute(
@@ -577,8 +761,24 @@ class NoteDB:
             "UPDATE recordings SET speakers = ?, embedded_at = NULL WHERE id = ?",
             (1 if marked else None, rec_id),
         )
+        if marked:
+            self._guess_direction(rec_id)
         if not self._put_away_if_empty(rec_id, now):
             self._apply_rule(rec_id, now)
+
+    def _guess_direction(self, rec_id: int) -> None:
+        """Caller holds the lock and commits. Never touches what the owner or the
+        refine step decided."""
+        rows = self._conn.execute(
+            "SELECT text FROM segments WHERE recording_id = ? AND text != '' ORDER BY idx LIMIT 8", (rec_id,)
+        ).fetchall()
+        guess = guess_direction([row["text"] for row in rows])
+        if guess:
+            self._conn.execute(
+                "UPDATE recordings SET direction = ?, direction_by = 'guess' WHERE id = ? AND kind = 'call'"
+                " AND (direction_by IS NULL OR direction_by = 'guess')",
+                (guess, rec_id),
+            )
 
     def _put_away_if_empty(self, rec_id: int, now: str) -> bool:
         """Caller holds the lock and commits."""
@@ -818,11 +1018,12 @@ class NoteDB:
         archived: bool = False,
         min_importance: int | None = None,
         category: str | None = None,
+        direction: str | None = None,
     ) -> list[dict[str, Any]]:
         """Newest first. Filters: kind, date range, one person, starred, and a word in
         the file name / person / title / summary / memo. Recordings that were put
         away are left out unless archived is set; then only those are listed."""
-        where, args = _filters(kind, date_from, date_to, "", who, starred, archived, min_importance, category)
+        where, args = _filters(kind, date_from, date_to, "", who, starred, archived, min_importance, category, direction)
         if name and name.strip():
             like = f"%{_like_escape(name.strip())}%"
             columns = ("name", "who", "title", "summary", "note")
@@ -831,7 +1032,7 @@ class NoteDB:
         sql = (
             "SELECT id, name, kind, who, started_at, duration, status, progress, error,"
             " title, refined_at, starred, note, importance, importance_by, category, archived,"
-            " audio_deleted_at FROM recordings"
+            " audio_deleted_at, subcategory, direction, direction_by FROM recordings"
         )
         if where:
             sql += " WHERE " + " AND ".join(where)
@@ -846,7 +1047,7 @@ class NoteDB:
                 "SELECT id, path, name, kind, who, started_at, duration, status, progress,"
                 " title, refined_at, refine_passes, summary, todos, starred, note,"
                 " importance, importance_by, importance_parts, category, category_by, archived,"
-                " audio_deleted_at, size, speakers, events, archived_at"
+                " audio_deleted_at, size, speakers, events, archived_at, subcategory, direction, direction_by"
                 " FROM recordings WHERE id = ?",
                 (rec_id,),
             ).fetchone()
@@ -868,10 +1069,12 @@ class NoteDB:
         importance: int | None = None,
         archived: bool | None = None,
         category: str | None = None,
+        direction: str | None = None,
     ) -> bool:
         """Star a recording, store the owner's memo, set how much it matters (1-100, 0
-        clears), pick its category ('' clears) and/or put it away or take it back out.
-        None leaves a value as it is.
+        clears), pick its category or a finer kind of it ('' clears), say who called
+        ('' = unknown) and/or put it away or take it back out. None leaves a value
+        as it is.
 
         What the owner decides here is never changed by the refine step.
         """
@@ -882,9 +1085,13 @@ class NoteDB:
         if importance is not None:
             sets.append("importance = ?, importance_by = ?, importance_parts = NULL")
             args += [max(1, min(MAX_IMPORTANCE, importance)), "user"] if importance else [None, None]
-        if category is not None and (not category or category in CATEGORIES):
-            sets.append("category = ?, category_by = ?")
-            args += [category, "user"] if category else [None, None]
+        if category is not None and (not category or category in CATEGORY_FILTERS):
+            top, sub = _split_category(category)
+            sets.append("category = ?, subcategory = ?, category_by = ?")
+            args += [top, sub, "user"] if category else [None, None, None]
+        if direction is not None and (not direction or direction in DIRECTIONS):
+            sets.append("direction = ?, direction_by = 'user'")
+            args.append(direction or None)
         if archived is not None:
             sets.append("archived = ?")
             args.append(1 if archived else 0)
@@ -1139,6 +1346,7 @@ class NoteDB:
         archived: bool = False,
         min_importance: int | None = None,
         category: str | None = None,
+        direction: str | None = None,
     ) -> list[dict[str, Any]]:
         """Segments whose raw or corrected text contains keyword, ignoring spaces. Newest first.
 
@@ -1150,7 +1358,7 @@ class NoteDB:
             return []
         match = "({0}text_nospace LIKE ? ESCAPE '\\' OR {0}fixed_nospace LIKE ? ESCAPE '\\')"
         terms = search_terms(keyword)
-        where, args = _filters(kind, date_from, date_to, "r.", who, starred, archived, min_importance, category)
+        where, args = _filters(kind, date_from, date_to, "r.", who, starred, archived, min_importance, category, direction)
         if len(terms) <= 1:
             like = f"%{_like_escape(needle)}%"
             where.insert(0, match.format("s."))
@@ -1173,7 +1381,7 @@ class NoteDB:
                 "SELECT s.recording_id, s.idx, s.start_s, s.end_s,"
                 " COALESCE(NULLIF(s.text_fixed, ''), s.text) AS text, s.text AS raw_text,"
                 " r.name, r.kind, r.who, r.started_at, r.duration, r.title, r.starred,"
-                " r.importance, r.category,"
+                " r.importance, r.category, r.subcategory, r.direction,"
                 " (SELECT COALESCE(NULLIF(p.text_fixed, ''), p.text) FROM segments p"
                 "   WHERE p.recording_id = s.recording_id AND p.idx = s.idx - 1) AS prev_text,"
                 " (SELECT COALESCE(NULLIF(n.text_fixed, ''), n.text) FROM segments n"
@@ -1232,6 +1440,8 @@ class NoteDB:
         category: str | None = None,
         parts: dict[str, int] | None = None,
         events: list[dict[str, Any]] | None = None,
+        subcategory: str | None = None,
+        direction: str | None = None,
     ) -> int | None:
         """Store the title and corrected segment texts. Raw text is never changed.
 
@@ -1289,7 +1499,8 @@ class NoteDB:
                     rec_id,
                 ),
             )
-            self._score(rec_id, importance, category, parts)
+            self._score(rec_id, importance, category, parts, subcategory)
+            self._direct(rec_id, direction)
             count = self._conn.execute(
                 "SELECT COUNT(*) FROM segments WHERE recording_id = ? AND text_fixed IS NOT NULL",
                 (rec_id,),
@@ -1303,13 +1514,18 @@ class NoteDB:
         importance: int | None,
         category: str | None,
         parts: dict[str, int] | None = None,
+        subcategory: str | None = None,
     ) -> None:
         """Caller holds the lock and commits."""
+        if subcategory in SUBCATEGORIES:  # the finer kind decides the category
+            category = subcategory.split(".", 1)[0]
         if category in CATEGORIES:
+            # Without a finer kind, one that belongs to this category is kept.
             self._conn.execute(
-                "UPDATE recordings SET category = ?, category_by = 'claude'"
+                "UPDATE recordings SET category = ?, category_by = 'claude', subcategory = CASE"
+                " WHEN ? IS NOT NULL THEN ? WHEN subcategory LIKE ? THEN subcategory ELSE NULL END"
                 " WHERE id = ? AND category_by IS NOT 'user'",
-                (category, rec_id),
+                (category, subcategory, subcategory, category + ".%", rec_id),
             )
         clean = {
             key: max(0, min(top, int(parts[key])))
@@ -1425,6 +1641,57 @@ class NoteDB:
                 out.append({"id": row["id"], "chunks": text_chunks(row["title"], row["summary"], lines)})
         return out
 
+    def word_candidates(self, words: list[str], limit: int = 40) -> list[dict[str, Any]]:
+        """Recordings that contain words of the question, in a line, the title or
+        the summary. A rare word counts for more than a common one."""
+        found: dict[int, dict[str, float]] = {}
+        with self._lock:
+            total = self._conn.execute(
+                "SELECT COUNT(*) FROM recordings WHERE status = ?", (STATUS_DONE,)
+            ).fetchone()[0]
+            for word in words[:MAX_MEANING_WORDS]:
+                needle = squash(word)
+                if len(needle) < 2:
+                    continue
+                like = f"%{_like_escape(needle)}%"
+                ids = {
+                    row[0] for row in self._conn.execute(
+                        "SELECT DISTINCT recording_id FROM segments WHERE text_nospace LIKE ? ESCAPE '\\'"
+                        " OR fixed_nospace LIKE ? ESCAPE '\\' LIMIT 3000",
+                        (like, like),
+                    )
+                }
+                ids.update(
+                    row[0] for row in self._conn.execute(
+                        "SELECT id FROM recordings WHERE REPLACE(COALESCE(title, '') || COALESCE(summary, ''), ' ', '')"
+                        " LIKE ? ESCAPE '\\' LIMIT 3000",
+                        (like,),
+                    )
+                )
+                weight = math.log((total + 1) / (len(ids) + 1)) + 0.1
+                for rec_id in ids:
+                    found.setdefault(rec_id, {})[word] = weight
+        ranked = sorted(found.items(), key=lambda item: (-sum(item[1].values()), -item[0]))[:limit]
+        return [{"recording_id": rec_id, "words": list(hit)} for rec_id, hit in ranked]
+
+    def chunks_for(self, ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+        """The text of these recordings in the same chunks the vectors were made from."""
+        out: dict[int, list[dict[str, Any]]] = {}
+        with self._lock:
+            for rec_id in ids:
+                row = self._conn.execute(
+                    "SELECT title, summary FROM recordings WHERE id = ?", (rec_id,)
+                ).fetchone()
+                if row is None:
+                    continue
+                lines = self._conn.execute(
+                    "SELECT idx, start_s, COALESCE(NULLIF(text_fixed, ''), text) AS text FROM segments"
+                    " WHERE recording_id = ? AND (text_fixed IS NULL OR text_fixed != '') ORDER BY idx",
+                    (rec_id,),
+                ).fetchall()
+                out[rec_id] = text_chunks(row["title"], row["summary"], lines)
+        return out
+
     def mark_embedded(self, rec_id: int, model: str) -> None:
         with self._lock:
             self._conn.execute(
@@ -1450,17 +1717,19 @@ class NoteDB:
         archived: bool = False,
         min_importance: int | None = None,
         category: str | None = None,
+        direction: str | None = None,
     ) -> dict[int, dict[str, Any]]:
         """The list rows of these recordings that also pass the panel's filters."""
         if not ids:
             return {}
-        where, args = _filters(kind, date_from, date_to, "", who, starred, archived, min_importance, category)
+        where, args = _filters(kind, date_from, date_to, "", who, starred, archived, min_importance, category, direction)
         where.append(f"id IN ({','.join('?' * len(ids))})")
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id, name, kind, who, started_at, duration, status, progress, error,"
                 " title, summary, refined_at, starred, note, importance, importance_by, category,"
-                " archived, audio_deleted_at FROM recordings WHERE " + " AND ".join(where),
+                " archived, audio_deleted_at, subcategory, direction, direction_by"
+                " FROM recordings WHERE " + " AND ".join(where),
                 [*args, *ids],
             ).fetchall()
         return {r["id"]: dict(r) for r in rows}
@@ -1473,8 +1742,19 @@ class NoteDB:
                 f"SELECT category, COUNT(*) AS n FROM recordings WHERE category IS NOT NULL AND {cond}"
                 " GROUP BY category"
             ).fetchall()
+            subs = self._conn.execute(
+                f"SELECT subcategory, COUNT(*) AS n FROM recordings WHERE subcategory IS NOT NULL AND {cond}"
+                " GROUP BY subcategory"
+            ).fetchall()
         counts = {row["category"]: row["n"] for row in rows}
-        return [{"category": c, "count": counts[c]} for c in CATEGORIES if c in counts]
+        finer = {row["subcategory"]: row["n"] for row in subs}
+        return [
+            {
+                "category": c, "count": counts[c],
+                "subs": [{"subcategory": s, "count": finer[s]} for s in SUBCATEGORIES if s in finer and s.startswith(c + ".")],
+            }
+            for c in CATEGORIES if c in counts
+        ]
 
     def set_importance(
         self,
@@ -1482,14 +1762,49 @@ class NoteDB:
         importance: int | None,
         category: str | None = None,
         parts: dict[str, int] | None = None,
+        subcategory: str | None = None,
+        direction: str | None = None,
     ) -> bool:
         """The refine step's verdict on a recording that already has its title."""
         with self._lock:
             if not self._conn.execute("SELECT 1 FROM recordings WHERE id = ?", (rec_id,)).fetchone():
                 return False
-            self._score(rec_id, importance, category, parts)
+            self._score(rec_id, importance, category, parts, subcategory)
+            self._direct(rec_id, direction)
             self._conn.commit()
         return True
+
+    def _direct(self, rec_id: int, direction: str | None) -> None:
+        """The refine step says who called. Caller holds the lock and commits."""
+        if direction in DIRECTIONS:
+            self._conn.execute(
+                "UPDATE recordings SET direction = ?, direction_by = 'claude'"
+                " WHERE id = ? AND kind = 'call' AND direction_by IS NOT 'user'",
+                (direction, rec_id),
+            )
+
+    def classify_queue(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Recordings with a title that still lack a finer kind, or calls where the
+        refine step has not said who called. Newest first, each with its first lines."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, kind, who, started_at, title, summary, category, subcategory, direction, direction_by"
+                " FROM recordings WHERE title IS NOT NULL AND archived IS NOT 1 AND status = ?"
+                " AND category IS NOT NULL AND category NOT IN ('empty', 'wrong', 'other')"
+                " AND ((subcategory IS NULL AND category_by IS NOT 'user')"
+                "  OR (kind = 'call' AND (direction_by IS NULL OR direction_by = 'guess')))"
+                " ORDER BY started_at DESC, id DESC LIMIT ?",
+                (STATUS_DONE, limit),
+            ).fetchall()
+            out = []
+            for row in rows:
+                lines = self._conn.execute(
+                    "SELECT COALESCE(NULLIF(text_fixed, ''), text) AS text FROM segments"
+                    " WHERE recording_id = ? AND (text_fixed IS NULL OR text_fixed != '') ORDER BY idx LIMIT 6",
+                    (row["id"],),
+                ).fetchall()
+                out.append({**dict(row), "opening": "\n".join(line["text"] for line in lines)[:600]})
+        return out
 
     # ---- audio files the owner does not want to keep ----------------------
 
@@ -1757,9 +2072,11 @@ def _filters(
     archived: bool = False,
     min_importance: int | None = None,
     category: str | None = None,
+    direction: str | None = None,
 ) -> tuple[list[str], list[Any]]:
     """WHERE parts: kind, inclusive local date range on started_at, one person, starred,
-    put away or not, and a lowest importance (recordings without one do not match)."""
+    put away or not, a lowest importance (recordings without one do not match), a
+    category or one finer kind of it ('category.kind'), and who called."""
     where: list[str] = []
     args: list[Any] = []
     where.append(f"{prefix}archived = 1" if archived else f"{prefix}archived IS NOT 1")
@@ -1767,8 +2084,11 @@ def _filters(
         where.append(f"{prefix}importance >= ?")
         args.append(min_importance)
     if category:
-        where.append(f"{prefix}category = ?")
+        where.append(f"{prefix}subcategory = ?" if "." in category else f"{prefix}category = ?")
         args.append(category)
+    if direction in DIRECTIONS:
+        where.append(f"{prefix}direction = ?")
+        args.append(direction)
     if kind:
         where.append(f"{prefix}kind = ?")
         args.append(kind)

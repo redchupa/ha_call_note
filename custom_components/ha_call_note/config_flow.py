@@ -18,6 +18,7 @@ from .const import (
     CONF_DB_DIR,
     CONF_EMBED_MODEL,
     CONF_EMBED_URL,
+    CONF_RERANK_URL,
     CONF_FALLBACK_STT,
     CONF_FOLDERS,
     CONF_LANGUAGE,
@@ -115,6 +116,11 @@ def _schema(hass: HomeAssistant, current: dict[str, Any]) -> vol.Schema:
             vol.Required(
                 CONF_EMBED_MODEL, default=current.get(CONF_EMBED_MODEL, DEFAULT_EMBED_MODEL)
             ): str,
+            # Optional: scores each candidate against the question, so that
+            # unrelated recordings can be left out of the answer.
+            vol.Optional(
+                CONF_RERANK_URL, description={"suggested_value": current.get(CONF_RERANK_URL)}
+            ): selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.URL)),
         }
     )
 
@@ -134,9 +140,10 @@ async def _validate(hass: HomeAssistant, user_input: dict[str, Any]) -> dict[str
         return {CONF_FOLDERS: "folder_not_found"}
     if await hass.async_add_executor_job(_unsafe_folders, user_input[CONF_FOLDERS], hass.config.config_dir):
         return {CONF_FOLDERS: "folder_not_allowed"}
-    url = (user_input.get(CONF_EMBED_URL) or "").strip()
-    if url and not url.startswith(("http://", "https://")):
-        return {CONF_EMBED_URL: "bad_url"}
+    for key in (CONF_EMBED_URL, CONF_RERANK_URL):
+        url = (user_input.get(key) or "").strip()
+        if url and not url.startswith(("http://", "https://")):
+            return {key: "bad_url"}
     target = (user_input.get(CONF_NOTIFY) or "").strip()
     if target and not target.startswith("notify."):
         return {CONF_NOTIFY: "bad_notify"}
@@ -149,7 +156,7 @@ def _normalize(user_input: dict[str, Any]) -> dict[str, Any]:
     data = dict(user_input)
     for key in (CONF_SCAN_INTERVAL, CONF_ACTIVE_START, CONF_ACTIVE_END, CONF_NOTIFY_MIN, CONF_PURGE_DAYS):
         data[key] = int(data[key])
-    for key in (CONF_EMBED_URL, CONF_NOTIFY, CONF_EMBED_MODEL):
+    for key in (CONF_EMBED_URL, CONF_NOTIFY, CONF_EMBED_MODEL, CONF_RERANK_URL):
         if key in data:
             data[key] = str(data[key]).strip()
     return data

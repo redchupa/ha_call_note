@@ -10,7 +10,15 @@ const CATEGORY_LABEL = {
   family: "가족", kids: "육아·학교", personal: "지인", home: "집·부동산·수리", car: "차량",
   booking: "예약·방문", shopping: "쇼핑·구매", service: "고객센터·AS", delivery: "택배·배달",
   memo: "메모·아이디어", wrong: "잘못 걸린 전화", ad: "광고", spam: "스팸", empty: "내용 없음", other: "기타",
+  store: "내 가게·쇼핑몰", community: "아파트·단체",
 };
+// The finer kinds of each category ('category.kind' -> label) and the order of
+// both, read from the server once so the panel and the integration agree.
+const SUB_LABEL = {};
+let TAXONOMY = Object.keys(CATEGORY_LABEL).map((category) => ({ category, label: CATEGORY_LABEL[category], subs: [] }));
+const DIRECTION_LABEL = { out: "내가 건 전화", in: "받은 전화" };
+const STRENGTH_LABEL = { high: "관련 높음", mid: "관련 있음" };
+const MEAN_EXAMPLES = "이사 날짜 정하기 · 치과 예약 변경 · 택배가 안 와서 문의 · 보험료 인상 안내 · 재고 있는지 물어봄";
 // What an importance (1-100) is made of: label and the most points a part can get.
 const PART_LABEL = {
   money: ["돈·계약", 25], promise: ["약속·기한", 20], info: ["다시 찾을 정보", 20],
@@ -202,9 +210,36 @@ function who(rec) {
 }
 
 // How much a recording is worth keeping (1-100) and what kind of call it was.
+function catName(rec) {
+  const top = CATEGORY_LABEL[rec.category];
+  const sub = SUB_LABEL[rec.subcategory];
+  return top && sub ? `${top} › ${sub}` : top || "";
+}
+
+// Who called. A guess from the first lines is shown with a question mark.
+function dirBadge(rec) {
+  if (rec.kind !== "call" || !DIRECTION_LABEL[rec.direction]) return "";
+  const guess = rec.direction_by === "guess";
+  const why = { guess: "첫 마디로 추정한 것", claude: "다듬기에서 내용으로 판단", user: "직접 정함" }[rec.direction_by] || "";
+  return `<span class="badge dir ${rec.direction}" title="${DIRECTION_LABEL[rec.direction]} · ${why}">${rec.direction === "out" ? "↗ 발신" : "↙ 수신"}${guess ? "?" : ""}</span>`;
+}
+
+function categoryOptions(selected, counts) {
+  return TAXONOMY.map((c) => {
+    const n = counts ? counts[c.category] : null;
+    if (counts && n === undefined && selected !== c.category && !c.subs.some((s) => s.subcategory === selected)) return "";
+    const tail = (count) => (counts ? ` (${(count || 0).toLocaleString()})` : "");
+    const subs = c.subs
+      .filter((s) => !counts || counts[s.subcategory] !== undefined || s.subcategory === selected)
+      .map((s) => `<option value="${s.subcategory}"${selected === s.subcategory ? " selected" : ""}>\u00a0\u00a0└ ${esc(s.label)}${tail(counts && counts[s.subcategory])}</option>`)
+      .join("");
+    return `<option value="${c.category}"${selected === c.category ? " selected" : ""}>${esc(c.label)}${tail(n)}</option>${subs}`;
+  }).join("");
+}
+
 function impBadge(rec) {
   const n = rec.importance;
-  const cat = CATEGORY_LABEL[rec.category] ? `<span class="badge">${CATEGORY_LABEL[rec.category]}</span>` : "";
+  const cat = (catName(rec) ? `<span class="badge">${esc(catName(rec))}</span>` : "") + dirBadge(rec);
   const gone = rec.audio_deleted_at ? `<span class="badge" title="음성 파일을 지운 녹음">음성 없음</span>` : "";
   if (!n) return cat + gone;
   const band = n >= 76 ? 5 : n >= 56 ? 4 : n >= 36 ? 3 : n >= 16 ? 2 : 1;
@@ -307,6 +342,9 @@ button.icon:hover { background: rgba(127,127,127,.15); }
 .badge.busy { background: rgba(var(--cn-rgb), .2); color: var(--cn-primary); }
 .badge.bad { background: rgba(219,68,55,.18); color: var(--error-color, #db4437); }
 .badge.ok { background: rgba(var(--cn-rgb), .14); color: var(--cn-primary); }
+.badge.dir.out { background: rgba(var(--cn-rgb), .14); color: var(--cn-primary); }
+.badge.dir.in { background: rgba(76,175,80,.18); color: #2e7d32; }
+.badge.rel.high { background: rgba(var(--cn-rgb), .22); color: var(--cn-primary); font-weight: 600; }
 .group-head { padding: 12px 14px 0; cursor: pointer; }
 .hit { display: flex; gap: 10px; width: 100%; text-align: left; border: 0; background: transparent; color: inherit; font: inherit;
   padding: 8px 14px; cursor: pointer; border-top: 1px solid var(--cn-divider); line-height: 1.5; }
@@ -417,7 +455,9 @@ class HaCallNotePanel extends HTMLElement {
     this._who = ""; // only this person's recordings
     this._starred = false;
     this._minImp = 0; // only this importance and above; 0 = all
-    this._category = ""; // only this category
+    this._category = ""; // only this category, or one finer kind of it
+    this._direction = ""; // only calls the owner made ('out') or got ('in')
+    this._meanInfo = null; // how the last meaning search was answered
     this._archived = false; // looking at the recordings that were put away
     this._people = null; // list of people while the "상대별" view is open
     this._recordings = [];
@@ -495,7 +535,7 @@ class HaCallNotePanel extends HTMLElement {
             <div class="mode" id="mode">
               <button data-mode="text" class="on" title="대본 내용에서 찾기">내용</button>
               <button data-mode="name" title="파일 이름·상대·제목에서 찾기">이름</button>
-              <button data-mode="mean" id="meanMode" title="낱말이 달라도 뜻이 가까운 녹음 찾기" hidden>뜻</button>
+              <button data-mode="mean" id="meanMode" title="낱말이 달라도 그 얘기를 한 녹음 찾기. 무슨 얘기였는지 짧게 적어요 (예: ${MEAN_EXAMPLES})" hidden>뜻</button>
             </div>
             <input id="q" type="search" autocomplete="off" enterkeyhint="search">
             <button class="icon" id="clear" title="지우기" hidden><ha-icon icon="mdi:close"></ha-icon></button>
@@ -510,6 +550,7 @@ class HaCallNotePanel extends HTMLElement {
             <button class="chip" id="starChip" data-star="1" title="별표한 녹음만">★ 별표</button>
             <select class="sel" id="impSel" title="고른 점수 이상인 녹음만 보기"><option value="">중요도 전체</option>${IMPORTANCE_STEPS.map((n) => `<option value="${n}">${n}점 이상</option>`).join("")}</select>
             <select class="sel" id="catSel" title="통화 종류로 골라 보기"><option value="">종류 전체</option></select>
+            <select class="sel" id="dirSel" title="내가 건 전화인지 받은 전화인지로 골라 보기 (첫 마디로 추정한 것 포함)"><option value="">발신·수신 전체</option><option value="out">↗ 내가 건 전화</option><option value="in">↙ 받은 전화</option></select>
             <button class="chip" id="archChip" data-arch="1" title="다시 볼 필요 없다고 정리된 녹음 (광고·스팸·내용 없음 등)">정리함</button>
             <button class="chip" id="peopleChip" data-people="1" title="상대별로 모아 보기">상대별</button>
             <button class="chip who on" id="whoChip" data-clearwho="1" title="이 상대만 보는 중. 누르면 해제" hidden></button>
@@ -577,6 +618,7 @@ class HaCallNotePanel extends HTMLElement {
       const sel = ev.target.closest(".sel");
       if (!sel) return;
       if (sel.id === "impSel") this._minImp = Number(sel.value) || 0;
+      else if (sel.id === "dirSel") this._direction = sel.value;
       else this._category = sel.value;
       sel.classList.toggle("on", !!sel.value);
       this._run();
@@ -674,7 +716,7 @@ class HaCallNotePanel extends HTMLElement {
 
   _setPlaceholder() {
     this._$("q").placeholder =
-      { text: "대본에서 찾을 말 (예: 냉장고, 보일러 수리)", mean: "뜻으로 찾기 (예: 이사 날짜를 정한 통화)" }[this._mode] ||
+      { text: "대본에서 찾을 말 (예: 냉장고, 보일러 수리)", mean: "무슨 얘기였는지 짧게 (예: 치과 예약 변경, 택배가 안 와서 문의)" }[this._mode] ||
       "파일 이름·상대 이름·제목·요약·메모로 찾기";
   }
 
@@ -743,12 +785,24 @@ class HaCallNotePanel extends HTMLElement {
     const sel = this._$("catSel");
     if (!sel) return;
     try {
+      if (!this._taxonomyLoaded) {
+        const tax = await this._ws({ type: `${DOMAIN}/taxonomy` });
+        TAXONOMY = tax.taxonomy;
+        for (const c of TAXONOMY) {
+          CATEGORY_LABEL[c.category] = c.label;
+          for (const s of c.subs) SUB_LABEL[s.subcategory] = s.label;
+        }
+        this._taxonomyLoaded = true;
+        if (!this._people) this._renderList();
+        this._renderImpRow();
+      }
       const res = await this._ws({ type: `${DOMAIN}/categories`, archived: this._archived });
-      const rows = res.categories.slice();
-      if (this._category && !rows.some((c) => c.category === this._category)) rows.push({ category: this._category, count: 0 });
-      sel.innerHTML = `<option value="">종류 전체</option>` + rows
-        .map((c) => `<option value="${esc(c.category)}">${esc(CATEGORY_LABEL[c.category] || c.category)} (${c.count.toLocaleString()})</option>`)
-        .join("");
+      const counts = {};
+      for (const c of res.categories) {
+        counts[c.category] = c.count;
+        for (const s of c.subs || []) counts[s.subcategory] = s.count;
+      }
+      sel.innerHTML = `<option value="">종류 전체</option>` + categoryOptions(this._category, counts);
       sel.value = this._category;
     } catch (_err) {
       /* the filter keeps its old options */
@@ -764,6 +818,7 @@ class HaCallNotePanel extends HTMLElement {
     if (this._starred) f.starred = true;
     if (this._minImp) f.min_importance = this._minImp;
     if (this._category) f.category = this._category;
+    if (this._direction) f.direction = this._direction;
     if (this._archived) f.archived = true;
     return f;
   }
@@ -812,9 +867,14 @@ class HaCallNotePanel extends HTMLElement {
       return;
     }
     const by = { user: "직접 정함", claude: "자동 판정", auto: "내용 없음", rule: "상대 규칙" }[rec.importance_by] || "아직 판정 전";
-    const cats = Object.entries(CATEGORY_LABEL)
-      .map(([key, label]) => `<option value="${key}"${rec.category === key ? " selected" : ""}>${label}</option>`)
-      .join("");
+    const cats = categoryOptions(rec.subcategory || rec.category || "", null);
+    const dirBy = { guess: "첫 마디로 추정한 값이에요. 틀렸으면 바꿔 주세요", claude: "다듬기에서 내용으로 판단한 값이에요", user: "직접 정한 값이에요" }[rec.direction_by] || "아직 모름";
+    const dirSel = rec.kind === "call"
+      ? `<select class="sel" id="dirSet" title="누가 건 전화인지 · ${dirBy}">
+          <option value="">발신·수신 모름</option>
+          ${Object.entries(DIRECTION_LABEL).map(([key, label]) => `<option value="${key}"${rec.direction === key ? " selected" : ""}>${key === "out" ? "↗" : "↙"} ${label}${rec.direction === key && rec.direction_by === "guess" ? " (추정)" : ""}</option>`).join("")}
+        </select>`
+      : "";
     let parts = "";
     try {
       const p = rec.importance_parts ? JSON.parse(rec.importance_parts) : null;
@@ -830,7 +890,7 @@ class HaCallNotePanel extends HTMLElement {
     row.innerHTML = `<span title="15 이하: 정리함 · 36~55: 보통 · 56 이상: 중요 · 76 이상: 꼭 보관">중요도</span>
       <input class="num" id="impNum" type="number" min="1" max="100" inputmode="numeric" value="${rec.importance || ""}" placeholder="–" title="1~100 사이로 직접 정해요. 비우면 지워요">
       <span>/100 · ${by}</span>
-      <select class="sel" id="catSet" title="통화 종류"><option value="">종류 없음</option>${cats}</select><span class="gap"></span>
+      <select class="sel" id="catSet" title="통화 종류 (└ 는 더 자세한 종류)"><option value="">종류 없음</option>${cats}</select>${dirSel}<span class="gap"></span>
       <button class="chip${rec.archived === 1 ? " on" : ""}" id="archBtn" title="목록과 검색에서 빼요. 정리함에서 다시 꺼낼 수 있어요">${rec.archived === 1 ? "정리함에서 꺼내기" : "정리함으로"}</button>
       ${rec.who ? ruleSelect("ruleSet", rec.rule, rec.rule_by) : ""}
       ${rec.audio_deleted_at ? "" : `<button class="chip danger" data-del="ask">음성 파일 삭제</button>`}${parts}`;
@@ -854,13 +914,25 @@ class HaCallNotePanel extends HTMLElement {
         Object.assign(rec, { importance: importance || null, importance_by: importance ? "user" : null, importance_parts: null });
       } else if (t.id === "catSet") {
         await this._ws({ type: `${DOMAIN}/set_mark`, recording_id: rec.id, category: t.value });
-        Object.assign(rec, { category: t.value || null, category_by: t.value ? "user" : null });
+        Object.assign(rec, {
+          category: t.value.split(".")[0] || null,
+          subcategory: t.value.includes(".") ? t.value : null,
+          category_by: t.value ? "user" : null,
+        });
         this._refreshCategories();
+      } else if (t.id === "dirSet") {
+        await this._ws({ type: `${DOMAIN}/set_mark`, recording_id: rec.id, direction: t.value });
+        Object.assign(rec, { direction: t.value || null, direction_by: "user" });
       } else {
         return;
       }
       for (const r of this._recordings) {
-        if (r.id === rec.id) Object.assign(r, { importance: rec.importance, importance_by: rec.importance_by, category: rec.category });
+        if (r.id === rec.id) {
+          Object.assign(r, {
+            importance: rec.importance, importance_by: rec.importance_by, category: rec.category,
+            subcategory: rec.subcategory, direction: rec.direction, direction_by: rec.direction_by,
+          });
+        }
       }
       this._renderImpRow();
       if (!this._people && !this._hits) this._renderList();
@@ -1135,11 +1207,12 @@ class HaCallNotePanel extends HTMLElement {
   async _searchMeaning() {
     const token = ++this._loadToken;
     this._hits = null;
-    this._$("list").innerHTML = `<div class="empty">뜻이 가까운 녹음을 찾는 중…</div>`;
+    this._$("list").innerHTML = `<div class="empty">그 얘기를 한 녹음을 찾는 중…<br>후보를 하나씩 질문과 맞춰 보느라 10~30초쯤 걸려요.</div>`;
     try {
       const res = await this._ws({ type: `${DOMAIN}/semantic_search`, query: this._query, ...this._filters() });
       if (token !== this._loadToken) return;
       this._recordings = res.recordings;
+      this._meanInfo = { reranked: !!res.reranked };
       this._hasMore = false;
       this._renderList();
     } catch (err) {
@@ -1232,12 +1305,19 @@ class HaCallNotePanel extends HTMLElement {
       return;
     }
 
-    note.textContent = this._recordings.length
-      ? `${this._mode === "mean" && this._query ? "뜻이 가까운" : this._mode === "name" && this._query ? "찾은" : "최근"} 녹음 ${this._recordings.length.toLocaleString()}${this._hasMore ? "+" : ""}개`
-      : "";
+    const meaning = this._mode === "mean" && !!this._query;
+    const count = `${this._recordings.length.toLocaleString()}${this._hasMore ? "+" : ""}개`;
+    note.textContent = !this._recordings.length
+      ? ""
+      : meaning
+        ? this._meanInfo?.reranked
+          ? `질문과 관련 있는 녹음 ${count} · 관련 높은 순`
+          : `뜻이 가까운 녹음 ${count} · 대략적인 순서 (다시 채점 서버가 없어요)`
+        : `${this._mode === "name" && this._query ? "찾은" : "최근"} 녹음 ${count}`;
     if (!this._recordings.length) {
-      listEl.innerHTML =
-        this._query || filtered
+      listEl.innerHTML = meaning
+        ? `<div class="empty">그 얘기를 한 녹음을 찾지 못했어요.<br>‘~한 통화’ 같은 말은 빼고, 무슨 얘기였는지만 짧게 적어 보세요.<br>예: ${MEAN_EXAMPLES}<br>이름·번호·정확한 낱말은 ‘내용’이나 ‘이름’으로 찾는 편이 정확해요.<br>아직 변환되지 않은 녹음은 찾지 못해요.${filtered ? "<br>종류·날짜·상대·별표 조건도 확인해 보세요." : ""}</div>`
+        : this._query || filtered
           ? `<div class="empty">조건에 맞는 녹음이 없어요.</div>`
           : `<div class="empty">아직 등록된 녹음이 없어요.<br>녹음 폴더에 파일이 들어오면 자동으로 나타나요.</div>`;
       return;
@@ -1245,7 +1325,7 @@ class HaCallNotePanel extends HTMLElement {
     const rows = this._recordings
       .map(
         (r) => `<button class="rec${r.id === selId ? " sel" : ""}" data-rec="${r.id}"${r.score !== undefined && r.idx != null ? ` data-idx="${r.idx}" data-start="${r.start_s}"` : ""}>
-          ${this._recHead(r, statusBadge(r))}
+          ${this._recHead(r, statusBadge(r) + (STRENGTH_LABEL[r.strength] ? `<span class="badge rel ${r.strength}" title="질문과 맞는 정도 ${Math.round((r.score || 0) * 100)}점">${STRENGTH_LABEL[r.strength]}</span>` : ""))}
           <div class="meta">${esc(KIND_LABEL[r.kind] || "")} · ${fmtDate(r.started_at)}${r.duration ? ` · ${fmtDuration(r.duration)}` : ""}</div>
           ${r.note ? `<div class="meta">메모: ${esc(r.note.length > 60 ? r.note.slice(0, 60) + "…" : r.note)}</div>` : ""}
         </button>`,

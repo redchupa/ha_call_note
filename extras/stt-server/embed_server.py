@@ -2,6 +2,8 @@
 
 Answers POST /v1/embeddings in the OpenAI format:
   {"model": "...", "input": ["text", ...], "input_type": "query" | "document"}
+and POST /v1/rerank (how well does each document answer the query, 0 to 1):
+  {"query": "...", "documents": ["text", ...]}
 The model runs on this machine (fastembed, ONNX on the CPU); nothing is sent
 anywhere else and no text is written to the log. Only the addresses listed in
 allow.txt (one per line) and this machine itself are answered.
@@ -16,9 +18,13 @@ THREADS = int(os.environ.get("CALLNOTE_EMBED_THREADS", "8"))
 MAX_BODY = 4 * 1024 * 1024
 MAX_TEXTS = 64
 MAX_CHARS = 4000
+RERANK_MODEL = os.environ.get("CALLNOTE_RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
+MAX_DOCS = 200
+MAX_DOC_CHARS = 1200
 
 _lock = threading.Lock()
 _model = None
+_reranker = None
 
 
 def allowed():
@@ -48,6 +54,18 @@ def embed(texts, kind):
         return [v.tolist() for v in model().embed(texts, batch_size=8)]
 
 
+def rerank(query, documents):
+    """One score from 0 to 1 per document. The model is loaded on first use."""
+    global _reranker
+    import math
+    with _lock:
+        if _reranker is None:
+            from fastembed.rerank.cross_encoder import TextCrossEncoder
+            _reranker = TextCrossEncoder(RERANK_MODEL, cache_dir=os.path.join(HERE, "embed-models"), threads=THREADS)
+        scores = list(_reranker.rerank(query, documents, batch_size=8))
+    return [1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, float(s))))) for s in scores]
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # no request lines, no text
         pass
@@ -68,13 +86,25 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.client_address[0] not in allowed():
             return self._send(403, {"error": "not allowed"})
-        if self.path.rstrip("/") != "/v1/embeddings":
+        path = self.path.rstrip("/")
+        if path not in ("/v1/embeddings", "/v1/rerank"):
             return self._send(404, {"error": "unknown path"})
         try:
             size = int(self.headers.get("Content-Length") or 0)
             if not 0 < size <= MAX_BODY:
                 return self._send(413, {"error": "bad size"})
             body = json.loads(self.rfile.read(size))
+            if path == "/v1/rerank":
+                query, docs = body["query"], body["documents"]
+                if not isinstance(query, str) or not query.strip() or not isinstance(docs, list):
+                    return self._send(400, {"error": "bad input"})
+                if not docs or len(docs) > MAX_DOCS or not all(isinstance(d, str) for d in docs):
+                    return self._send(400, {"error": "bad input"})
+                scores = rerank(query[:MAX_CHARS], [d[:MAX_DOC_CHARS] for d in docs])
+                return self._send(200, {
+                    "model": RERANK_MODEL,
+                    "results": [{"index": i, "relevance_score": round(s, 5)} for i, s in enumerate(scores)],
+                })
             texts = body["input"]
             if isinstance(texts, str):
                 texts = [texts]

@@ -115,10 +115,21 @@ def source_path(rec_id: int) -> Path:
 
 
 CATEGORIES = (
-    "work", "client", "finance", "public", "health", "family", "kids", "personal",
-    "home", "car", "booking", "shopping", "service", "delivery", "memo",
+    "work", "client", "store", "finance", "public", "health", "family", "kids", "personal",
+    "home", "community", "car", "booking", "shopping", "service", "delivery", "memo",
     "wrong", "ad", "spam", "empty", "other",
 )
+DIRECTIONS = ("out", "in")  # the owner called / the owner was called
+
+
+def split_kind(value: Any) -> dict[str, str]:
+    """'store.supplier' -> category + finer kind; 'store' -> category only.
+    Call Note itself checks that the finer kind exists."""
+    value = str(value or "").strip()
+    top = value.split(".", 1)[0]
+    if top not in CATEGORIES:
+        return {}
+    return {"category": top, "subcategory": value} if "." in value else {"category": top}
 IMPORTANCE_PARTS = {"money": 25, "promise": 20, "info": 20, "relation": 15, "unique": 10, "density": 10}
 
 
@@ -154,6 +165,9 @@ async def cmd_source(ha: HomeAssistant, args: argparse.Namespace) -> None:
     ]
     if rec.get("speakers"):
         lines.insert(1, "# [me] = the owner of the phone, [them] = the other party (guessed from the voice; can be wrong)")
+    if rec.get("kind") == "call" and rec.get("direction") and rec.get("direction_by") == "guess":
+        lines.insert(1, f"# who called, guessed from the first lines (check it): {rec['direction']}"
+                        " (out = the owner called, in = the owner was called)")
     glossary = (await ha.call("glossary_list"))["entries"]
     if glossary:
         # Words the owner already told Call Note about: they are fixed without a "fixes" entry.
@@ -205,8 +219,10 @@ def read_answer(path: Path) -> dict[str, Any]:
             answer["importance"] = max(1, sum(clean.values()))
     if "importance" not in answer and data.get("importance") is not None:
         answer["importance"] = max(1, min(100, int(data["importance"])))
-    if data.get("category") in CATEGORIES:
-        answer["category"] = data["category"]
+    # "category" may be a finer kind ('store.supplier'); "subcategory" is accepted too.
+    answer.update(split_kind(data.get("subcategory") or data.get("category")))
+    if data.get("direction") in DIRECTIONS:
+        answer["direction"] = data["direction"]
     events = []
     for event in data.get("events") or []:
         title = " ".join(str(event.get("title", "")).split())[:MAX_TITLE]
@@ -241,8 +257,7 @@ async def cmd_push(ha: HomeAssistant, args: argparse.Namespace) -> None:
 
 async def cmd_score(ha: HomeAssistant, args: argparse.Namespace) -> None:
     msg: dict[str, Any] = {"recording_id": args.id, "importance": args.importance}
-    if args.category:
-        msg["category"] = args.category
+    msg.update(split_kind(args.category))
     await ha.call("set_importance", **msg)
     print(f"scored: {args.id} -> {args.importance} ({args.category or '-'})")
 
@@ -284,6 +299,55 @@ async def cmd_person_push(ha: HomeAssistant, args: argparse.Namespace) -> None:
         (WORK_DIR / "people.txt").unlink(missing_ok=True)
 
 
+async def cmd_kinds(ha: HomeAssistant, args: argparse.Namespace) -> None:
+    """Every category with its finer kinds, as Call Note itself knows them."""
+    for cat in (await ha.call("taxonomy"))["taxonomy"]:
+        print(f"{cat['category']} — {cat['label']}")
+        for sub in cat["subs"]:
+            print(f"    {sub['subcategory']} — {sub['label']}")
+
+
+async def cmd_classify(ha: HomeAssistant, args: argparse.Namespace) -> None:
+    """Refined recordings that lack a finer kind or a verdict on who called."""
+    res = await ha.call("classify_queue", limit=args.limit)
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    out = WORK_DIR / "classify.txt"
+    lines = []
+    for rec in res["recordings"]:
+        summary = " ".join((rec.get("summary") or "").split())
+        lines.append(
+            f"## id {rec['id']} | kind {rec.get('kind')} | {rec['started_at'][:10]} | category {rec.get('category')}"
+            f" | finer kind {rec.get('subcategory') or '-'} | who called {rec.get('direction') or '-'}"
+            f" ({rec.get('direction_by') or 'unknown'})"
+        )
+        lines.append(f"title: {rec.get('title') or ''}")
+        lines.append(f"summary: {summary}")
+        lines.append("first lines:")
+        lines.extend("    " + " ".join(line.split()) for line in (rec.get("opening") or "").split("\n") if line.strip())
+        lines.append("")
+    out.write_text("\n".join(lines), encoding="utf-8")
+    print(f"file: {out}")
+    print(f"recordings: {len(res['recordings'])}")
+
+
+async def cmd_classify_push(ha: HomeAssistant, args: argparse.Namespace) -> None:
+    path = Path(args.answer)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    count = 0
+    for item in data if isinstance(data, list) else [data]:
+        msg: dict[str, Any] = {"recording_id": int(item["id"])}
+        msg.update(split_kind(item.get("subcategory") or item.get("category")))
+        if item.get("direction") in DIRECTIONS:
+            msg["direction"] = item["direction"]
+        if len(msg) > 1:
+            await ha.call("set_importance", **msg)
+            count += 1
+    print(f"stored: {count} recordings")
+    if not args.keep:
+        path.unlink(missing_ok=True)
+        (WORK_DIR / "classify.txt").unlink(missing_ok=True)
+
+
 async def cmd_clear(ha: HomeAssistant, args: argparse.Namespace) -> None:
     await ha.call("clear_refined", recording_id=args.id)
     print("cleared")
@@ -301,7 +365,7 @@ async def main() -> None:
     p = sub.add_parser("score", help="set only the importance of a recording that has its title")
     p.add_argument("id", type=int)
     p.add_argument("importance", type=int, choices=range(1, 101), metavar="1-100")
-    p.add_argument("category", nargs="?", choices=CATEGORIES)
+    p.add_argument("category", nargs="?", help="a category or a finer kind such as store.supplier")
     p = sub.add_parser("source")
     p.add_argument("id", type=int)
     p.add_argument("--out")
@@ -317,13 +381,19 @@ async def main() -> None:
     p = sub.add_parser("person-push")
     p.add_argument("answer")
     p.add_argument("--keep", action="store_true")
+    sub.add_parser("kinds", help="every category with its finer kinds")
+    p = sub.add_parser("classify", help="refined recordings without a finer kind or a verdict on who called")
+    p.add_argument("--limit", type=int, default=30)
+    p = sub.add_parser("classify-push")
+    p.add_argument("answer")
+    p.add_argument("--keep", action="store_true")
     p = sub.add_parser("clear")
     p.add_argument("id", type=int)
     args = parser.parse_args()
 
     url, token = connection(args.env)
     async with HomeAssistant(url, token) as ha:
-        await {"queue": cmd_queue, "source": cmd_source, "push": cmd_push, "clear": cmd_clear, "score": cmd_score, "redo": cmd_redo, "people": cmd_people, "person-push": cmd_person_push}[args.cmd](ha, args)
+        await {"queue": cmd_queue, "source": cmd_source, "push": cmd_push, "clear": cmd_clear, "score": cmd_score, "redo": cmd_redo, "people": cmd_people, "person-push": cmd_person_push, "kinds": cmd_kinds, "classify": cmd_classify, "classify-push": cmd_classify_push}[args.cmd](ha, args)
 
 
 if __name__ == "__main__":

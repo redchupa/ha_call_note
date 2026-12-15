@@ -17,6 +17,17 @@ from typing import Any
 import numpy as np
 
 MAX_HITS = 60
+# Meaning search asks the re-scoring server about this many pieces of text ...
+DENSE_CANDIDATES = 50  # ... the closest in meaning
+WORD_CANDIDATES = 40  # ... recordings that contain words of the question
+DOC_CHARS = 600
+# Re-scored relevance runs from 0 to 1. Below MIN_SCORE a recording is not about
+# the question; from STRONG_SCORE on it clearly is.
+MIN_SCORE = 0.05
+STRONG_SCORE = 0.3
+MAX_RESULTS = 30
+ROUGH_RESULTS = 20  # shown when there is no re-scoring server
+RERANK_TIMEOUT = 180
 EMBED_TIMEOUT = 120  # seconds for one request to the embedding server
 
 
@@ -96,19 +107,44 @@ class VectorStore:
         self._rows = [(r[0], r[1], r[2]) for r in rows]
         self._matrix = np.frombuffer(b"".join(r[3] for r in rows), dtype=np.float16).reshape(len(rows), -1)
 
-    def search(self, query: Any, limit: int = MAX_HITS) -> list[dict[str, Any]]:
-        """The recordings closest in meaning, best first: for each one its best
-        chunk (where to start listening) and the score."""
+    def _scores(self, query: Any) -> tuple[Any, list[tuple[int, int | None, float | None]]] | None:
         vec = np.frombuffer(pack(query), dtype=np.float16).astype(np.float32)
         with self._lock:
             if self._matrix is None:
                 self._load()
             matrix, rows = self._matrix, self._rows
         if not rows or matrix.shape[1] != vec.shape[0]:
-            return []
+            return None
         scores = np.empty(len(rows), dtype=np.float32)
         for start in range(0, len(rows), 4096):  # in blocks: no full float32 copy
             scores[start : start + 4096] = matrix[start : start + 4096].astype(np.float32) @ vec
+        return scores, rows
+
+    def nearest(self, query: Any, limit: int, per_recording: int = 2) -> list[dict[str, Any]]:
+        """The chunks closest in meaning, best first, at most a few per recording."""
+        found = self._scores(query)
+        if found is None:
+            return []
+        scores, rows = found
+        out: list[dict[str, Any]] = []
+        taken: dict[int, int] = {}
+        for pos in np.argsort(-scores)[: limit * 6]:
+            rec_id, idx, start_s = rows[int(pos)]
+            if taken.get(rec_id, 0) >= per_recording:
+                continue
+            taken[rec_id] = taken.get(rec_id, 0) + 1
+            out.append({"recording_id": rec_id, "score": round(float(scores[int(pos)]), 4), "idx": idx, "start_s": start_s})
+            if len(out) >= limit:
+                break
+        return out
+
+    def search(self, query: Any, limit: int = MAX_HITS) -> list[dict[str, Any]]:
+        """The recordings closest in meaning, best first: for each one its best
+        chunk (where to start listening) and the score."""
+        found = self._scores(query)
+        if found is None:
+            return []
+        scores, rows = found
         best: dict[int, tuple[float, int | None, float | None]] = {}
         for pos in np.argsort(-scores)[: limit * 8]:
             rec_id, idx, start_s = rows[int(pos)]
@@ -146,6 +182,42 @@ async def embed(hass: Any, url: str, model: str, texts: list[str], kind: str) ->
     if len(vectors) != len(texts):
         raise ValueError("the embedding server answered with a different number of vectors")
     return vectors
+
+
+async def rerank(hass: Any, url: str, query: str, documents: list[str]) -> list[float]:
+    """Ask the re-scoring server how well each text answers the query (0 to 1)."""
+    import aiohttp  # noqa: PLC0415
+
+    from homeassistant.helpers.aiohttp_client import async_get_clientsession  # noqa: PLC0415
+
+    session = async_get_clientsession(hass)
+    async with session.post(
+        url,
+        json={"query": query, "documents": documents},
+        timeout=aiohttp.ClientTimeout(total=RERANK_TIMEOUT),
+    ) as response:
+        response.raise_for_status()
+        data = await response.json()
+    scores = [0.0] * len(documents)
+    for item in data["results"]:
+        scores[int(item["index"])] = float(item["relevance_score"])
+    return scores
+
+
+def pick_chunks(chunks: list[dict[str, Any]], words: list[str], limit: int = 2) -> list[dict[str, Any]]:
+    """The chunks of one recording that contain the most words of the question."""
+    scored = []
+    for chunk in chunks:
+        flat = "".join(chunk["text"].split())
+        count = sum(1 for word in words if word in flat)
+        if count:
+            scored.append((count, chunk))
+    scored.sort(key=lambda item: -item[0])
+    return [chunk for _, chunk in scored[:limit]]
+
+
+def strength(score: float) -> str:
+    return "high" if score >= STRONG_SCORE else "mid" if score >= MIN_SCORE else "low"
 
 
 def vectors_path(backup_dir: str) -> str:

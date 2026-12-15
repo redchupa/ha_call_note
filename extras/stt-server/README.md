@@ -26,3 +26,7 @@
 4. 통합 옵션의 "임베딩 서버 주소"에 `http://<이 PC>:10301/v1/embeddings`를 넣습니다.
 
 대본이 이 서버로 전송되므로 **내 네트워크 안의 서버만** 쓰세요. 서버는 글을 저장하거나 로그에 남기지 않습니다.
+
+## 다시 채점 (rerank)
+
+`embed_server.py`는 `/v1/rerank`에도 답합니다 (`{"query": "...", "documents": ["...", ...]}` → 문서마다 0~1 점수). 처음 요청받을 때 `BAAI/bge-reranker-v2-m3` 모델을 내려받아 CPU로 돌립니다 (약 2.3GB, 후보 90개에 10~20초). Call Note 옵션의 "의미 검색 다시 채점 서버 주소"에 `http://<이 PC>:10301/v1/rerank`를 넣으면 뜻 검색이 관련 없는 녹음을 결과에서 뺍니다. 더 빠른 대신 조금 덜 정확한 `BAAI/bge-reranker-v2-m3-int8`은 환경 변수 `CALLNOTE_RERANK_MODEL`로 고를 수 있습니다.

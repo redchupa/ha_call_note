@@ -22,7 +22,7 @@ from .const import (
     DOMAIN,
     SIGNAL_UPDATED,
 )
-from .db import CATEGORIES, IMPORTANCE_PARTS, MAX_DIGEST
+from .db import CATEGORIES, CATEGORY_FILTERS, DIRECTIONS, IMPORTANCE_PARTS, MAX_DIGEST, SUBCATEGORIES, taxonomy
 from .scanner import delete_file
 
 _LOGGER = logging.getLogger(__name__)
@@ -47,6 +47,8 @@ def async_register(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_delete_archived_audio)
     websocket_api.async_register_command(hass, ws_retranscribe)
     websocket_api.async_register_command(hass, ws_categories)
+    websocket_api.async_register_command(hass, ws_taxonomy)
+    websocket_api.async_register_command(hass, ws_classify_queue)
     websocket_api.async_register_command(hass, ws_glossary_list)
     websocket_api.async_register_command(hass, ws_glossary_set)
     websocket_api.async_register_command(hass, ws_glossary_delete)
@@ -105,7 +107,8 @@ async def ws_stats(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
         vol.Optional("starred", default=False): bool,
         vol.Optional("archived", default=False): bool,
         vol.Optional("min_importance"): _IMPORTANCE,
-        vol.Optional("category"): vol.In(CATEGORIES),
+        vol.Optional("category"): vol.In(CATEGORY_FILTERS),
+        vol.Optional("direction"): vol.In(DIRECTIONS),
     }
 )
 @websocket_api.async_response
@@ -125,6 +128,7 @@ async def ws_list(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
         msg["archived"],
         msg.get("min_importance"),
         msg.get("category"),
+        msg.get("direction"),
     )
     connection.send_result(msg["id"], {"recordings": rows})
 
@@ -142,7 +146,8 @@ async def ws_list(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
         vol.Optional("starred", default=False): bool,
         vol.Optional("archived", default=False): bool,
         vol.Optional("min_importance"): _IMPORTANCE,
-        vol.Optional("category"): vol.In(CATEGORIES),
+        vol.Optional("category"): vol.In(CATEGORY_FILTERS),
+        vol.Optional("direction"): vol.In(DIRECTIONS),
     }
 )
 @websocket_api.async_response
@@ -161,6 +166,7 @@ async def ws_search(hass: HomeAssistant, connection: websocket_api.ActiveConnect
         msg["archived"],
         msg.get("min_importance"),
         msg.get("category"),
+        msg.get("direction"),
     )
     connection.send_result(msg["id"], {"hits": hits})
 
@@ -208,9 +214,11 @@ async def ws_refine_queue(hass: HomeAssistant, connection: websocket_api.ActiveC
     {
         vol.Required("type"): f"{DOMAIN}/set_importance",
         vol.Required("recording_id"): int,
-        vol.Required("importance"): _IMPORTANCE,
+        vol.Optional("importance"): _IMPORTANCE,
         vol.Optional("category"): vol.In(CATEGORIES),
         vol.Optional("importance_parts"): _PARTS,
+        vol.Optional("subcategory"): vol.In(SUBCATEGORIES),
+        vol.Optional("direction"): vol.In(DIRECTIONS),
     }
 )
 @websocket_api.async_response
@@ -219,8 +227,8 @@ async def ws_set_importance(hass: HomeAssistant, connection: websocket_api.Activ
     if (db := _db(hass, connection, msg["id"])) is None:
         return
     ok = await hass.async_add_executor_job(
-        db.set_importance, msg["recording_id"], msg["importance"], msg.get("category"),
-        msg.get("importance_parts"),
+        db.set_importance, msg["recording_id"], msg.get("importance"), msg.get("category"),
+        msg.get("importance_parts"), msg.get("subcategory"), msg.get("direction"),
     )
     if not ok:
         connection.send_error(msg["id"], "not_found", "Unknown recording")
@@ -253,6 +261,8 @@ async def ws_set_importance(hass: HomeAssistant, connection: websocket_api.Activ
         vol.Optional("todos"): vol.All([vol.All(str, vol.Length(max=500))], vol.Length(max=30)),
         vol.Optional("importance"): _IMPORTANCE,
         vol.Optional("category"): vol.In(CATEGORIES),
+        vol.Optional("subcategory"): vol.In(SUBCATEGORIES),
+        vol.Optional("direction"): vol.In(DIRECTIONS),
         vol.Optional("importance_parts"): _PARTS,
         # Dated appointments: {"title", "start": date or date-time, "end" (optional)}
         vol.Optional("events"): vol.All(
@@ -287,6 +297,8 @@ async def ws_set_refined(hass: HomeAssistant, connection: websocket_api.ActiveCo
         msg.get("category"),
         msg.get("importance_parts"),
         msg.get("events"),
+        msg.get("subcategory"),
+        msg.get("direction"),
     )
     if count is None or before is None:
         connection.send_error(msg["id"], "not_found", "Unknown recording")
@@ -430,7 +442,8 @@ async def ws_people(hass: HomeAssistant, connection: websocket_api.ActiveConnect
         vol.Optional("note"): vol.All(str, vol.Length(max=4000)),
         vol.Optional("importance"): vol.All(int, vol.Range(min=0, max=100)),  # 0 clears
         vol.Optional("archived"): bool,
-        vol.Optional("category"): vol.Any("", vol.In(CATEGORIES)),  # '' clears
+        vol.Optional("category"): vol.Any("", vol.In(CATEGORY_FILTERS)),  # '' clears
+        vol.Optional("direction"): vol.Any("", vol.In(DIRECTIONS)),  # '' = unknown
     }
 )
 @websocket_api.async_response
@@ -445,6 +458,7 @@ async def ws_set_mark(hass: HomeAssistant, connection: websocket_api.ActiveConne
         msg.get("importance"),
         msg.get("archived"),
         msg.get("category"),
+        msg.get("direction"),
     )
     if not ok:
         connection.send_error(msg["id"], "not_found", "Unknown recording")
@@ -537,6 +551,30 @@ async def ws_categories(hass: HomeAssistant, connection: websocket_api.ActiveCon
         return
     rows = await hass.async_add_executor_job(db.category_counts, msg["archived"])
     connection.send_result(msg["id"], {"categories": rows})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/taxonomy"})
+@callback
+def ws_taxonomy(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Every category with its finer kinds and their labels."""
+    connection.send_result(msg["id"], {"taxonomy": taxonomy()})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/classify_queue",
+        vol.Optional("limit", default=30): vol.All(int, vol.Range(min=1, max=200)),
+    }
+)
+@websocket_api.async_response
+async def ws_classify_queue(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Refined recordings that still lack a finer kind or a verdict on who called."""
+    if (db := _db(hass, connection, msg["id"])) is None:
+        return
+    rows = await hass.async_add_executor_job(db.classify_queue, msg["limit"])
+    connection.send_result(msg["id"], {"recordings": rows})
 
 
 @websocket_api.require_admin
@@ -658,7 +696,8 @@ async def ws_set_person_digest(hass: HomeAssistant, connection: websocket_api.Ac
         vol.Optional("starred", default=False): bool,
         vol.Optional("archived", default=False): bool,
         vol.Optional("min_importance"): _IMPORTANCE,
-        vol.Optional("category"): vol.In(CATEGORIES),
+        vol.Optional("category"): vol.In(CATEGORY_FILTERS),
+        vol.Optional("direction"): vol.In(DIRECTIONS),
     }
 )
 @websocket_api.async_response
@@ -671,7 +710,7 @@ async def ws_semantic_search(hass: HomeAssistant, connection: websocket_api.Acti
         connection.send_error(msg["id"], "not_configured", "Meaning search is not set up")
         return
     try:
-        rows = await engine.semantic_search(
+        found = await engine.semantic_search(
             msg["query"],
             kind=msg.get("kind"),
             date_from=msg.get("date_from"),
@@ -681,12 +720,13 @@ async def ws_semantic_search(hass: HomeAssistant, connection: websocket_api.Acti
             archived=msg["archived"],
             min_importance=msg.get("min_importance"),
             category=msg.get("category"),
+            direction=msg.get("direction"),
         )
     except Exception as err:  # the embedding server is on another machine
         _LOGGER.debug("Meaning search failed: %s", type(err).__name__)
         connection.send_error(msg["id"], "server_down", "The embedding server does not answer")
         return
-    connection.send_result(msg["id"], {"recordings": rows})
+    connection.send_result(msg["id"], found)
 
 
 # ---- word list: words the STT engine keeps getting wrong ---------------------

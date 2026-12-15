@@ -19,7 +19,8 @@
           "notify_min_importance": "Lowest importance to announce",
           "purge_days": "Empty the put-away box after (days)",
           "embed_url": "Embedding server for meaning search (optional)",
-          "embed_model": "Embedding model name"
+          "embed_model": "Embedding model name",
+          "rerank_url": "Re-scoring server for meaning search (optional)"
         },
         "data_description": {
           "stt_entity": "Pick a local engine such as the Whisper app. A cloud engine would send your recordings outside your home.",
@@ -32,7 +33,8 @@
           "notify_min_importance": "1-100. Default 76.",
           "purge_days": "0 turns it off. The audio file of a recording is deleted this many days after it was put away. The transcript stays. Starred recordings, ones with a memo and ones you scored yourself are kept. Deleted files cannot be brought back. At least 7 days.",
           "embed_url": "Use a server on your own network only: transcripts are sent to this address. Any server that answers the OpenAI format (/v1/embeddings) works.",
-          "embed_model": "Passed to the server as it is. Changing it makes all vectors again."
+          "embed_model": "Passed to the server as it is. Changing it makes all vectors again.",
+          "rerank_url": "Scores each candidate against your question so unrelated recordings are left out. Transcripts are sent to this address: use a server on your own network. It must answer the '/v1/rerank' format (query + documents)."
         }
       }
     },
@@ -67,7 +69,8 @@
           "notify_min_importance": "Lowest importance to announce",
           "purge_days": "Empty the put-away box after (days)",
           "embed_url": "Embedding server for meaning search (optional)",
-          "embed_model": "Embedding model name"
+          "embed_model": "Embedding model name",
+          "rerank_url": "Re-scoring server for meaning search (optional)"
         },
         "data_description": {
           "fallback_stt_entity": "While the engine above is off, recordings of the last 7 days are transcribed with this one first, and again once the engine above is back.",
@@ -76,7 +79,8 @@
           "notify_min_importance": "1-100. Default 76.",
           "purge_days": "0 turns it off. The audio file of a recording is deleted this many days after it was put away. The transcript stays. Starred recordings, ones with a memo and ones you scored yourself are kept. Deleted files cannot be brought back. At least 7 days.",
           "embed_url": "Use a server on your own network only: transcripts are sent to this address. Any server that answers the OpenAI format (/v1/embeddings) works.",
-          "embed_model": "Passed to the server as it is. Changing it makes all vectors again."
+          "embed_model": "Passed to the server as it is. Changing it makes all vectors again.",
+          "rerank_url": "Scores each candidate against your question so unrelated recordings are left out. Transcripts are sent to this address: use a server on your own network. It must answer the '/v1/rerank' format (query + documents)."
         }
       }
     },

@@ -32,6 +32,7 @@ from .const import (
     CONF_ACTIVE_START,
     CONF_EMBED_MODEL,
     CONF_EMBED_URL,
+    CONF_RERANK_URL,
     CONF_FALLBACK_STT,
     CONF_FOLDERS,
     CONF_LANGUAGE,
@@ -102,6 +103,9 @@ class CallNoteEngine:
         self.purge_days = int(conf.get(CONF_PURGE_DAYS) or 0)
         self.embed_url: str = (conf.get(CONF_EMBED_URL) or "").strip()
         self.embed_model: str = (conf.get(CONF_EMBED_MODEL) or DEFAULT_EMBED_MODEL).strip()
+        self.rerank_url: str = (conf.get(CONF_RERANK_URL) or "").strip()
+        if not self.rerank_url.startswith(("http://", "https://")):
+            self.rerank_url = ""
         self.vectors: Any | None = None  # semantic.VectorStore once meaning search is on
         self._embed_warned = False
         self._wake = asyncio.Event()
@@ -231,18 +235,83 @@ class CallNoteEngine:
                     )
                 await asyncio.sleep(300)
 
-    async def semantic_search(self, query: str, **filters: Any) -> list[dict[str, Any]]:
-        """Recordings closest in meaning to the query that pass the filters."""
-        if self.vectors is None:
-            return []
-        from . import semantic  # noqa: PLC0415
+    async def semantic_search(self, query: str, **filters: Any) -> dict[str, Any]:
+        """Recordings about what the query asks, best first, that pass the filters.
 
-        vector = (await semantic.embed(self.hass, self.embed_url, self.embed_model, [query], "query"))[0]
-        hits = await self.hass.async_add_executor_job(self.vectors.search, vector)
-        rows = await self.hass.async_add_executor_job(
-            lambda: self.db.recordings_by_id([h["recording_id"] for h in hits], **filters)
+        Candidates come from two sides: the chunks closest in meaning, and the
+        recordings that contain words of the question. With a re-scoring server
+        each candidate is then scored against the question and the unrelated
+        ones are dropped; without one the answer is a rough order only.
+        """
+        if self.vectors is None:
+            return {"recordings": [], "reranked": False}
+        from . import semantic  # noqa: PLC0415
+        from .db import meaning_query, meaning_words  # noqa: PLC0415
+
+        job = self.hass.async_add_executor_job
+        question = meaning_query(query)
+        words = meaning_words(question)
+        vector = (await semantic.embed(self.hass, self.embed_url, self.embed_model, [question], "query"))[0]
+        near = await job(self.vectors.nearest, vector, semantic.DENSE_CANDIDATES * 8)
+        worded = await job(self.db.word_candidates, words, semantic.WORD_CANDIDATES * 4)
+        ids = list(dict.fromkeys([h["recording_id"] for h in near] + [w["recording_id"] for w in worded]))
+        rows = await job(lambda: self.db.recordings_by_id(ids, **filters))
+        near = [h for h in near if h["recording_id"] in rows][: semantic.DENSE_CANDIDATES]
+        worded = [w for w in worded if w["recording_id"] in rows][: semantic.WORD_CANDIDATES]
+
+        if not self.rerank_url:
+            order: dict[int, dict[str, Any]] = {}
+            for w in worded:  # recordings that say the words first, then the closest in meaning
+                order.setdefault(w["recording_id"], {"score": None, "idx": None, "start_s": None})
+            for h in near:
+                entry = order.setdefault(h["recording_id"], h)
+                if entry.get("score") is None:
+                    entry.update(score=h["score"], idx=h["idx"], start_s=h["start_s"])
+            picked = list(order.items())[: semantic.ROUGH_RESULTS]
+            return {
+                "recordings": [{**rows[rec_id], **hit, "recording_id": rec_id, "strength": None} for rec_id, hit in picked],
+                "reranked": False,
+            }
+
+        wanted = list(dict.fromkeys([h["recording_id"] for h in near] + [w["recording_id"] for w in worded]))
+        chunks = await job(self.db.chunks_for, wanted)
+        candidates: list[tuple[int, dict[str, Any]]] = []
+        seen: set[tuple[int, int | None]] = set()
+
+        def add(rec_id: int, chunk: dict[str, Any]) -> None:
+            if (rec_id, chunk["idx"]) not in seen:
+                seen.add((rec_id, chunk["idx"]))
+                candidates.append((rec_id, chunk))
+
+        for h in near:
+            for chunk in chunks.get(h["recording_id"], ()):
+                if chunk["idx"] == h["idx"]:
+                    add(h["recording_id"], chunk)
+                    break
+        for w in worded:
+            for chunk in semantic.pick_chunks(chunks.get(w["recording_id"], []), w["words"]):
+                add(w["recording_id"], chunk)
+        if not candidates:
+            return {"recordings": [], "reranked": True}
+        scores = await semantic.rerank(
+            self.hass, self.rerank_url, question, [chunk["text"][: semantic.DOC_CHARS] for _, chunk in candidates]
         )
-        return [{**rows[h["recording_id"]], **h} for h in hits if h["recording_id"] in rows]
+        best: dict[int, tuple[float, dict[str, Any]]] = {}
+        for (rec_id, chunk), score in zip(candidates, scores):
+            if rec_id not in best or score > best[rec_id][0]:
+                best[rec_id] = (score, chunk)
+        ranked = sorted(best.items(), key=lambda item: -item[1][0])
+        kept = [item for item in ranked if item[1][0] >= semantic.MIN_SCORE][: semantic.MAX_RESULTS]
+        return {
+            "recordings": [
+                {
+                    **rows[rec_id], "recording_id": rec_id, "score": round(score, 4),
+                    "idx": chunk["idx"], "start_s": chunk["start_s"], "strength": semantic.strength(score),
+                }
+                for rec_id, (score, chunk) in kept
+            ],
+            "reranked": True,
+        }
 
     async def async_scan(self) -> int:
         """Register new, fully uploaded files. Returns how many were added."""
