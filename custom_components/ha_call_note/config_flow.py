@@ -20,6 +20,8 @@ from .const import (
     CONF_EMBED_URL,
     CONF_RERANK_URL,
     CONF_FALLBACK_STT,
+    CONF_POWER_OFF_URL,
+    CONF_WAKE_MAC,
     CONF_FOLDERS,
     CONF_LANGUAGE,
     CONF_NOTIFY,
@@ -46,6 +48,7 @@ from .outbox import (
     notify_choices,
     notify_targets,
 )
+from .power import clean_mac
 from .scanner import unsafe_folder
 
 _HOUR = selector.NumberSelector(
@@ -151,6 +154,14 @@ def _schema(hass: HomeAssistant, current: dict[str, Any]) -> vol.Schema:
             vol.Optional(
                 CONF_RERANK_URL, description={"suggested_value": current.get(CONF_RERANK_URL)}
             ): selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.URL)),
+            # Optional: switch the machine with the engine on when work waits for it
+            # (Wake-on-LAN), and off again when the work is done.
+            vol.Optional(
+                CONF_WAKE_MAC, description={"suggested_value": current.get(CONF_WAKE_MAC)}
+            ): str,
+            vol.Optional(
+                CONF_POWER_OFF_URL, description={"suggested_value": current.get(CONF_POWER_OFF_URL)}
+            ): selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.URL)),
         }
     )
 
@@ -170,10 +181,15 @@ async def _validate(hass: HomeAssistant, user_input: dict[str, Any]) -> dict[str
         return {CONF_FOLDERS: "folder_not_found"}
     if await hass.async_add_executor_job(_unsafe_folders, user_input[CONF_FOLDERS], hass.config.config_dir):
         return {CONF_FOLDERS: "folder_not_allowed"}
-    for key in (CONF_EMBED_URL, CONF_RERANK_URL):
+    for key in (CONF_EMBED_URL, CONF_RERANK_URL, CONF_POWER_OFF_URL):
         url = (user_input.get(key) or "").strip()
         if url and not url.startswith(("http://", "https://")):
             return {key: "bad_url"}
+    mac = str(user_input.get(CONF_WAKE_MAC) or "").strip()
+    if mac and not clean_mac(mac):
+        return {CONF_WAKE_MAC: "bad_mac"}
+    if (user_input.get(CONF_POWER_OFF_URL) or "").strip() and not mac:
+        return {CONF_POWER_OFF_URL: "off_needs_wake"}
     if bad_notify_targets(user_input.get(CONF_NOTIFY)):
         return {CONF_NOTIFY: "bad_notify"}
     if 0 < int(user_input.get(CONF_PURGE_DAYS) or 0) < MIN_PURGE_DAYS:
@@ -189,8 +205,12 @@ def _normalize(user_input: dict[str, Any]) -> dict[str, Any]:
         data[key] = int(data[key])
     # A field that was emptied is stored as empty: left out, the value from the
     # first setup would come back and the owner could never switch it off.
-    for key in (CONF_EMBED_URL, CONF_RERANK_URL, CONF_FALLBACK_STT, CONF_TODO_ENTITY, CONF_CALENDAR_ENTITY):
+    for key in (
+        CONF_EMBED_URL, CONF_RERANK_URL, CONF_FALLBACK_STT, CONF_TODO_ENTITY, CONF_CALENDAR_ENTITY,
+        CONF_POWER_OFF_URL,
+    ):
         data[key] = str(data.get(key) or "").strip()
+    data[CONF_WAKE_MAC] = clean_mac(data.get(CONF_WAKE_MAC))
     if CONF_EMBED_MODEL in data:
         data[CONF_EMBED_MODEL] = str(data[CONF_EMBED_MODEL]).strip()
     data[CONF_NOTIFY] = notify_targets(data.get(CONF_NOTIFY))

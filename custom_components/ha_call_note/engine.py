@@ -7,7 +7,10 @@ from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
 import json
 import logging
+import time
 from typing import Any
+
+import aiohttp
 
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.components.stt import (
@@ -20,12 +23,14 @@ from homeassistant.components.stt import (
     SpeechResultState,
     async_get_speech_to_text_entity,
 )
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 
-from . import audio
+from . import audio, power
 from .const import (
     AUDIO_EXTENSIONS,
     CONF_ACTIVE_END,
@@ -34,6 +39,8 @@ from .const import (
     CONF_EMBED_URL,
     CONF_RERANK_URL,
     CONF_FALLBACK_STT,
+    CONF_POWER_OFF_URL,
+    CONF_WAKE_MAC,
     CONF_FOLDERS,
     CONF_LANGUAGE,
     CONF_PURGE_DAYS,
@@ -115,6 +122,14 @@ class CallNoteEngine:
         self._down_warned = False
         self._storage_down = False  # the recording folder could not be read
         self._audio_failures = 0
+        # Optional: switch the machine with the chosen engine on when work waits
+        # for it, and off again when the work is done (only if we switched it on).
+        self.wake_mac: str = power.clean_mac(conf.get(CONF_WAKE_MAC))
+        self.power_off_url: str = (conf.get(CONF_POWER_OFF_URL) or "").strip()
+        if not self.power_off_url.startswith(("http://", "https://")):
+            self.power_off_url = ""
+        self._power = power.Plan(can_off=bool(self.power_off_url))
+        self._gave_up_warned = False
 
     # ---- lifecycle ----------------------------------------------------
 
@@ -128,6 +143,10 @@ class CallNoteEngine:
         if self.embed_url.startswith(("http://", "https://")):
             self.entry.async_create_background_task(
                 self.hass, self._embed_loop(), "ha_call_note embed"
+            )
+        if self.wake_mac:
+            self.entry.async_create_background_task(
+                self.hass, self._power_loop(), "ha_call_note power"
             )
 
     def wake(self) -> None:
@@ -221,6 +240,7 @@ class CallNoteEngine:
                         ]
                     await self.hass.async_add_executor_job(store.save, rec["id"], rows)
                     await self.hass.async_add_executor_job(self.db.mark_embedded, rec["id"], self.embed_model)
+                    self._power.used(time.monotonic())
                     await asyncio.sleep(0.2)
                 if self._embed_warned:
                     self._embed_warned = False
@@ -258,6 +278,7 @@ class CallNoteEngine:
         try:
             vector = (await semantic.embed(self.hass, self.embed_url, self.embed_model, [question], "query"))[0]
             near = await job(self.vectors.nearest, vector, semantic.DENSE_CANDIDATES * 8)
+            self._power.used(time.monotonic())
         except asyncio.CancelledError:
             raise
         except Exception as err:
@@ -396,9 +417,16 @@ class CallNoteEngine:
         else:
             state = "fallback" if self._fallback_ready() else "down"
         since = self._down_since.isoformat(timespec="seconds") if self._down_since else None
+        if state in ("down", "fallback") and self.wake_mac:
+            now = time.monotonic()
+            if self._power.waking(now):
+                state = "waking"
+            elif self._power.asleep:
+                state = "asleep"
         return {
             "state": state,
             "since": since,
+            "auto_power": bool(self.wake_mac),
             "semantic": self.vectors is not None,
             "purge_days": self.purge_days if self.purge_days >= MIN_PURGE_DAYS else 0,
         }
@@ -414,12 +442,22 @@ class CallNoteEngine:
             self._notify()
 
     def _fallback_ready(self) -> bool:
-        return self.fallback_entity_id is not None and self._down_seconds() >= FALLBACK_AFTER
+        if self.fallback_entity_id is None or self._down_seconds() < FALLBACK_AFTER:
+            return False
+        if self.wake_mac and self._allowed_now():
+            # The machine is being switched on: the stand-in only steps in when
+            # that has not worked for as long.
+            return self._power.waited(time.monotonic()) >= FALLBACK_AFTER
+        return True
 
     async def _pause_down(self) -> None:
         """Wait before asking the engine again. Short at first: right after a
         restart the entity is simply not loaded yet."""
         long_down = self._down_seconds() >= 120
+        if self.wake_mac and (self._power.asleep or self._power.waking(time.monotonic())):
+            # Off on purpose, or just switched on: no warning, and ask again soon.
+            await asyncio.sleep(30)
+            return
         if long_down and not self._down_warned:
             self._down_warned = True
             _LOGGER.warning(
@@ -427,6 +465,81 @@ class CallNoteEngine:
                 self.stt_entity_id,
             )
         await asyncio.sleep(STT_DOWN_PAUSE if long_down else 30)
+
+    # ---- switching the engine's machine on and off ---------------------------
+
+    async def _power_loop(self) -> None:
+        job = self.hass.async_add_executor_job
+        self._power.woke = await job(power.load_woke, self.db.backup_dir)
+        self._power.used(time.monotonic())
+        while True:
+            await asyncio.sleep(60)
+            try:
+                await self._power_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # never let this loop die
+                _LOGGER.debug("Power check failed: %s", type(err).__name__)
+
+    async def _power_tick(self) -> None:
+        job = self.hass.async_add_executor_job
+        plan = self._power
+        work = not self._storage_down and (
+            await job(self.db.next_job) is not None or await job(self.db.next_redo) is not None
+        )
+        was_woke, was_asleep = plan.woke, plan.asleep
+        now = time.monotonic()
+        action = plan.tick(now, self._down_since is not None, work, self._allowed_now())
+        if action == "wake":
+            await job(power.send_magic, self.wake_mac)
+            _LOGGER.info("Work waits for the engine: sent a wake-up packet (try %s)", plan.tries)
+            self._notify()
+        elif action == "off":
+            status = await self._ask_off()
+            if plan.off_result(status):
+                _LOGGER.info("The work is done: asked the engine's machine to switch off")
+                self._mark_down()
+            else:
+                _LOGGER.info("The engine's machine is in use or refused (%s): left on", status)
+            self._notify()
+        if plan.gave_up and not self._gave_up_warned:
+            self._gave_up_warned = True
+            _LOGGER.warning(
+                "The engine's machine did not come on after %s wake-up packets; trying again later",
+                power.WAKE_TRIES,
+            )
+        elif not plan.gave_up:
+            self._gave_up_warned = False
+        if plan.woke != was_woke:
+            await job(power.save_woke, self.db.backup_dir, plan.woke)
+        if plan.asleep != was_asleep:
+            self._notify()
+        if self._down_since is not None and plan.waking(now):
+            self._nudge_engine()
+
+    async def _ask_off(self) -> int | None:
+        """The status of the request to switch off; None when nobody answered."""
+        try:
+            async with async_get_clientsession(self.hass).post(
+                self.power_off_url, json={}, timeout=aiohttp.ClientTimeout(total=15, connect=5)
+            ) as resp:
+                return resp.status
+        except (aiohttp.ClientError, TimeoutError, OSError):
+            return None
+
+    def _nudge_engine(self) -> None:
+        """Home Assistant retries an integration whose server was off only now
+        and then: once the machine is coming up, ask it to try at once."""
+        if async_get_speech_to_text_entity(self.hass, self.stt_entity_id) is None:
+            found = er.async_get(self.hass).async_get(self.stt_entity_id)
+            owner = (
+                self.hass.config_entries.async_get_entry(found.config_entry_id)
+                if found is not None and found.config_entry_id
+                else None
+            )
+            if owner is not None and owner.state is ConfigEntryState.SETUP_RETRY:
+                self.hass.async_create_task(self.hass.config_entries.async_reload(owner.entry_id))
+        self.wake()
 
     async def _primary(self) -> Any | None:
         """The chosen engine's entity when it answers, else None."""
@@ -613,6 +726,7 @@ class CallNoteEngine:
             await self.hass.async_add_executor_job(
                 self.db.save_segment, rec_id, idx, seg_start, seg_end, text, progress
             )
+            self._power.used(time.monotonic())
             self._notify()
 
         await self.hass.async_add_executor_job(
@@ -680,6 +794,7 @@ class CallNoteEngine:
                 await self.hass.async_add_executor_job(
                     self.db.redo_segment, rec_id, idx, seg_start, seg_end, text
                 )
+                self._power.used(time.monotonic())
             await self.hass.async_add_executor_job(self.db.set_redo, rec_id, idx + 1)
         await self.hass.async_add_executor_job(self.db.finish_redo, rec_id, self.stt_entity_id)
         self._notify()

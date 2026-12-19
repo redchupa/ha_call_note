@@ -21,7 +21,9 @@
           "purge_days": "Empty the put-away box after (days)",
           "embed_url": "Embedding server for meaning search (optional)",
           "embed_model": "Embedding model name",
-          "rerank_url": "Re-scoring server for meaning search (optional)"
+          "rerank_url": "Re-scoring server for meaning search (optional)",
+          "wake_mac": "Switch the engine's machine on: its MAC address (optional)",
+          "power_off_url": "Switch it off when the work is done: address to ask (optional)"
         },
         "data_description": {
           "stt_entity": "Pick a local engine such as the Whisper app. A cloud engine would send your recordings outside your home.",
@@ -36,7 +38,9 @@
           "embed_url": "Use a server on your own network only: transcripts are sent to this address. Any server that answers the OpenAI format (/v1/embeddings) works.",
           "embed_model": "Passed to the server as it is. Changing it makes all vectors again.",
           "rerank_url": "Scores each candidate against your question so unrelated recordings are left out. Transcripts are sent to this address: use a server on your own network. It must answer the '/v1/rerank' format (query + documents).",
-          "push_hours": "Default 24 (one day). 72 = 3 days, 168 = a week. A recording older than this is not sent to the to-do list, the calendar or as a notice when it is refined. It still shows in the panel."
+          "push_hours": "Default 24 (one day). 72 = 3 days, 168 = a week. A recording older than this is not sent to the to-do list, the calendar or as a notice when it is refined. It still shows in the panel.",
+          "wake_mac": "When a recording waits for the engine above and it does not answer, a Wake-on-LAN packet is sent to this address (for example AA:BB:CC:DD:EE:FF). The machine must have Wake-on-LAN switched on and start the engine by itself when it boots. Leave empty to switch this off.",
+          "power_off_url": "About 10 minutes after the last piece of work, this address gets a POST request, but only when this integration switched the machine on. The server in extras/stt-server answers it at /v1/power/off and refuses while somebody is signed in. Leave empty to keep the machine on."
         }
       }
     },
@@ -46,7 +50,9 @@
       "folder_not_allowed": "This folder cannot be used. The Home Assistant configuration folder and system folders cannot be recording folders.",
       "bad_url": "Enter an address that starts with http:// or https://.",
       "bad_notify": "Only names that start with notify. can be used.",
-      "purge_too_soon": "Enter 7 days or more, or 0 to turn it off."
+      "purge_too_soon": "Enter 7 days or more, or 0 to turn it off.",
+      "bad_mac": "Enter a MAC address such as AA:BB:CC:DD:EE:FF.",
+      "off_needs_wake": "Switching off needs the MAC address above: only a machine this integration switched on is switched off."
     },
     "abort": {
       "single_instance_allowed": "Call Note is already set up."
@@ -73,7 +79,9 @@
           "purge_days": "Empty the put-away box after (days)",
           "embed_url": "Embedding server for meaning search (optional)",
           "embed_model": "Embedding model name",
-          "rerank_url": "Re-scoring server for meaning search (optional)"
+          "rerank_url": "Re-scoring server for meaning search (optional)",
+          "wake_mac": "Switch the engine's machine on: its MAC address (optional)",
+          "power_off_url": "Switch it off when the work is done: address to ask (optional)"
         },
         "data_description": {
           "fallback_stt_entity": "While the engine above is off, recordings of the last 7 days are transcribed with this one first, and again once the engine above is back.",
@@ -84,7 +92,9 @@
           "embed_url": "Use a server on your own network only: transcripts are sent to this address. Any server that answers the OpenAI format (/v1/embeddings) works.",
           "embed_model": "Passed to the server as it is. Changing it makes all vectors again.",
           "rerank_url": "Scores each candidate against your question so unrelated recordings are left out. Transcripts are sent to this address: use a server on your own network. It must answer the '/v1/rerank' format (query + documents).",
-          "push_hours": "Default 24 (one day). 72 = 3 days, 168 = a week. A recording older than this is not sent to the to-do list, the calendar or as a notice when it is refined. It still shows in the panel."
+          "push_hours": "Default 24 (one day). 72 = 3 days, 168 = a week. A recording older than this is not sent to the to-do list, the calendar or as a notice when it is refined. It still shows in the panel.",
+          "wake_mac": "When a recording waits for the engine above and it does not answer, a Wake-on-LAN packet is sent to this address (for example AA:BB:CC:DD:EE:FF). The machine must have Wake-on-LAN switched on and start the engine by itself when it boots. Leave empty to switch this off.",
+          "power_off_url": "About 10 minutes after the last piece of work, this address gets a POST request, but only when this integration switched the machine on. The server in extras/stt-server answers it at /v1/power/off and refuses while somebody is signed in. Leave empty to keep the machine on."
         }
       }
     },
@@ -94,7 +104,9 @@
       "folder_not_allowed": "This folder cannot be used. The Home Assistant configuration folder and system folders cannot be recording folders.",
       "bad_url": "Enter an address that starts with http:// or https://.",
       "bad_notify": "Only names that start with notify. can be used.",
-      "purge_too_soon": "Enter 7 days or more, or 0 to turn it off."
+      "purge_too_soon": "Enter 7 days or more, or 0 to turn it off.",
+      "bad_mac": "Enter a MAC address such as AA:BB:CC:DD:EE:FF.",
+      "off_needs_wake": "Switching off needs the MAC address above: only a machine this integration switched on is switched off."
     }
   },
   "entity": {

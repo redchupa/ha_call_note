@@ -949,7 +949,7 @@ class HaCallNotePanel extends HTMLElement {
       if (s.archived) parts.push(`정리함 ${s.archived.toLocaleString()}`);
       if (s.redo) parts.push(`다시 받아쓰기 대기 ${s.redo.toLocaleString()}`);
       if (s.last_backup) parts.push(`백업 ${s.last_backup.slice(5).replace("-", "/")}`);
-      const eng = { down: "⚠ 음성 인식 엔진이 꺼져 있어 기다리는 중", fallback: "⚠ 주 엔진이 꺼져 있어 최근 녹음은 예비 엔진으로 받아쓰는 중 (주 엔진이 켜지면 다시 받아써요)", storage: "⚠ 녹음 폴더를 읽을 수 없어 기다리는 중" }[s.engine?.state];
+      const eng = { down: "⚠ 음성 인식 엔진이 꺼져 있어 기다리는 중", fallback: "⚠ 주 엔진이 꺼져 있어 최근 녹음은 예비 엔진으로 받아쓰는 중 (주 엔진이 켜지면 다시 받아써요)", storage: "⚠ 녹음 폴더를 읽을 수 없어 기다리는 중", waking: "엔진 PC를 켜는 중 · 켜지면 바로 받아써요", asleep: "엔진 PC는 꺼 둠 · 새 녹음이 오면 자동으로 켜요" }[s.engine?.state];
       if (eng) parts.unshift(eng); // first, so a narrow header does not cut it off
       if (s.engine?.purge_days) parts.push(`정리함 음성은 ${s.engine.purge_days}일 뒤 자동 삭제`);
       const mean = this._$("meanMode");

@@ -4,11 +4,13 @@ Answers POST /v1/embeddings in the OpenAI format:
   {"model": "...", "input": ["text", ...], "input_type": "query" | "document"}
 and POST /v1/rerank (how well does each document answer the query, 0 to 1):
   {"query": "...", "documents": ["text", ...]}
+and POST /v1/power/off: switch this machine off in a minute, for Call Note's
+"switch off when the work is done". Refused (409) while somebody is signed in.
 The model runs on this machine (fastembed, ONNX on the CPU); nothing is sent
 anywhere else and no text is written to the log. Only the addresses listed in
 allow.txt (one per line) and this machine itself are answered.
 """
-import json, os, sys, threading, time
+import json, os, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -66,6 +68,36 @@ def rerank(query, documents):
     return [1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, float(s))))) for s in scores]
 
 
+def signed_in():
+    """Is somebody using this machine? Unknown counts as yes: never switch off then."""
+    if os.name != "nt":
+        return True  # only Windows is handled here
+    try:
+        out = subprocess.run(["quser"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    # quser lists sessions on stdout; with nobody signed in it prints nothing there.
+    return len([line for line in out.stdout.splitlines() if line.strip()]) > 1
+
+
+def power_off():
+    if os.environ.get("CALLNOTE_POWER_OFF", "1") != "1":
+        return 403, {"error": "switched off in this server"}
+    if signed_in():
+        return 409, {"error": "in use"}
+    try:
+        done = subprocess.run(
+            ["shutdown", "/s", "/t", "60", "/c", "Call Note: the work is done"],
+            capture_output=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 500, {"error": "failed"}
+    if done.returncode != 0:
+        return 500, {"error": "failed"}
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} switching off in 60 seconds (asked by Call Note)", flush=True)
+    return 200, {"ok": True, "seconds": 60}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # no request lines, no text
         pass
@@ -87,6 +119,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.client_address[0] not in allowed():
             return self._send(403, {"error": "not allowed"})
         path = self.path.rstrip("/")
+        if path == "/v1/power/off":
+            return self._send(*power_off())
         if path not in ("/v1/embeddings", "/v1/rerank"):
             return self._send(404, {"error": "unknown path"})
         try:

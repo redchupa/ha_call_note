@@ -21,6 +21,8 @@ CONF_PURGE_DAYS = "purge_days"
 CONF_EMBED_URL = "embed_url"
 CONF_EMBED_MODEL = "embed_model"
 CONF_RERANK_URL = "rerank_url"
+CONF_WAKE_MAC = "wake_mac"
+CONF_POWER_OFF_URL = "power_off_url"
 
 # Read each time they are used, so changing them does not restart the engine.
 LIVE_OPTIONS = (CONF_TODO_ENTITY, CONF_CALENDAR_ENTITY, CONF_NOTIFY, CONF_NOTIFY_MIN, CONF_PUSH_HOURS)

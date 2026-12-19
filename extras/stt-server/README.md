@@ -30,3 +30,11 @@
 ## 다시 채점 (rerank)
 
 `embed_server.py`는 `/v1/rerank`에도 답합니다 (`{"query": "...", "documents": ["...", ...]}` → 문서마다 0~1 점수). 처음 요청받을 때 `BAAI/bge-reranker-v2-m3` 모델을 내려받아 CPU로 돌립니다 (약 2.3GB, 후보 90개에 10~20초). Call Note 옵션의 "의미 검색 다시 채점 서버 주소"에 `http://<이 PC>:10301/v1/rerank`를 넣으면 뜻 검색이 관련 없는 녹음을 결과에서 뺍니다. 더 빠른 대신 조금 덜 정확한 `BAAI/bge-reranker-v2-m3-int8`은 환경 변수 `CALLNOTE_RERANK_MODEL`로 고를 수 있습니다.
+
+## 일이 끝나면 PC 끄기 (선택)
+
+`embed_server.py`는 `POST /v1/power/off`를 받으면 60초 뒤에 이 PC를 끕니다 (Windows). `allow.txt`에 적힌 주소의 요청만 받고, 누가 로그인해 있으면 `409`로 거절합니다. Call Note 옵션의 "일이 끝나면 자동으로 끄기"에 `http://<이 PC>:10301/v1/power/off`를 넣고, "엔진 PC 자동으로 켜기"에 이 PC의 MAC 주소를 넣으면 됩니다. Call Note는 자기가 Wake-on-LAN으로 켠 경우에만 이 요청을 보냅니다.
+
+- PC의 BIOS와 랜카드 설정에서 Wake-on-LAN을 켜 두어야 합니다.
+- 로그인하지 않아도 서버가 시작되게 하세요 (예: 작업 스케줄러의 "시스템 시작 시" 트리거).
+- 이 기능을 막으려면 환경 변수 `CALLNOTE_POWER_OFF=0`으로 서버를 실행합니다.
