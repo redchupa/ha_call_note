@@ -420,7 +420,10 @@ class CallNoteEngine:
         if state in ("down", "fallback") and self.wake_mac:
             now = time.monotonic()
             if self._power.waking(now):
-                state = "waking"
+                # Once the stand-in works, say so: packets still go out, but
+                # "switching on" would hide that recordings are being done.
+                if state == "down":
+                    state = "waking"
             elif self._power.asleep:
                 state = "asleep"
         return {
