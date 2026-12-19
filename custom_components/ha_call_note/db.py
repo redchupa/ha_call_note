@@ -239,6 +239,7 @@ MAX_SEGMENT_CHARS = 2000
 _REPEAT = re.compile(r"(.{2,40}?)(?:\s*\1){4,}", re.S)
 MISSING_ERROR = "File is missing"
 KEEP_BEFORE_REDO = "notes-keep-before-redo.db"
+STAND_IN_DAYS = 7  # how recent a stand-in transcript must be to be refined before it is redone
 
 
 # An engine that can tell voices apart starts each turn with one of these marks.
@@ -947,6 +948,15 @@ class NoteDB:
                 " todos = NULL, refined_at = NULL, refine_passes = NULL WHERE id = ?",
                 (engine, rec_id),
             )
+            # What was sent for the old text is not sent again in other words.
+            row = self._conn.execute("SELECT sent FROM recordings WHERE id = ?", (rec_id,)).fetchone()
+            sent = json.loads(row["sent"]) if row and row["sent"] else {}
+            if sent.get("todos") or sent.get("events"):
+                sent["closed"] = True
+                self._conn.execute(
+                    "UPDATE recordings SET sent = ? WHERE id = ?",
+                    (json.dumps(sent, ensure_ascii=False), rec_id),
+                )
             # 'Nothing was said' was judged from the old text: judge again.
             self._conn.execute(
                 "UPDATE recordings SET importance = NULL, importance_by = NULL, category = NULL,"
@@ -1455,19 +1465,25 @@ class NoteDB:
                     f"SELECT COUNT(*) FROM recordings WHERE {cond}", (STATUS_DONE,)
                 ).fetchone()[0]
             return {"recordings": [dict(r) for r in rows], "remaining": int(left)}
+        # A recent recording that the stand-in engine transcribed while the chosen
+        # engine was off is refined too: its title, to-dos and notice must not wait
+        # for days. It is refined once more after it was transcribed again.
+        recent = (datetime.now() - timedelta(days=STAND_IN_DAYS)).isoformat(timespec="seconds")
         with self._lock:
             rows = self._conn.execute(
                 "SELECT r.id, r.name, r.kind, r.who, r.started_at, r.duration,"
                 " (SELECT COUNT(*) FROM segments s WHERE s.recording_id = r.id) AS segments,"
                 " (SELECT COALESCE(SUM(LENGTH(s.text)), 0) FROM segments s"
                 "   WHERE s.recording_id = r.id) AS chars"
-                " FROM recordings r WHERE r.status = ? AND r.refined_at IS NULL AND r.redo IS NULL"
+                " FROM recordings r WHERE r.status = ? AND r.refined_at IS NULL"
+                " AND (r.redo IS NULL OR (r.redo = 0 AND r.started_at >= ?))"
                 " ORDER BY r.started_at DESC, r.id DESC LIMIT ?",
-                (STATUS_DONE, limit),
+                (STATUS_DONE, recent, limit),
             ).fetchall()
             left = self._conn.execute(
-                "SELECT COUNT(*) FROM recordings WHERE status = ? AND refined_at IS NULL AND redo IS NULL",
-                (STATUS_DONE,),
+                "SELECT COUNT(*) FROM recordings WHERE status = ? AND refined_at IS NULL"
+                " AND (redo IS NULL OR (redo = 0 AND started_at >= ?))",
+                (STATUS_DONE, recent),
             ).fetchone()[0]
         return {"recordings": [dict(r) for r in rows], "remaining": int(left)}
 
@@ -1611,6 +1627,8 @@ class NoteDB:
             if row is None:
                 return []
             sent = json.loads(row["sent"]) if row["sent"] else {}
+            if sent.get("closed"):
+                return []
             known = list(sent.get(column) or [])
             fresh = [item for item in json.loads(row["items"]) if key(item) not in known]
             if not fresh:

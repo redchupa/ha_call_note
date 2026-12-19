@@ -342,7 +342,7 @@ def test_deleted_audio_keeps_or_drops_the_text_as_asked(store):
 
 def test_audio_deleted_while_waiting_to_be_transcribed_again(store):
     """It can not be transcribed again any more, so it stops waiting and gets a title."""
-    rid = _add(store, "a.m4a", "가", datetime.now())
+    rid = _add(store, "a.m4a", "가", datetime.now() - timedelta(days=60))  # an old one, queued in bulk
     _transcribe(store, rid, ["내용이 있는 녹음"])
     store._conn.execute("UPDATE recordings SET redo = 0 WHERE id = ?", (rid,))
     store._conn.commit()
@@ -369,3 +369,50 @@ def test_refine_tool_leaves_out_a_broken_finer_kind():
     assert tool.split_kind("store.") == {"category": "store"}
     assert tool.split_kind("store.a b;c") == {"category": "store"}
     assert tool.split_kind("nonsense.x") == {}
+
+
+def _stand_in(store, name, started, texts):
+    """Transcribed by the stand-in engine while the chosen one was off."""
+    rid = _add(store, name, "가", started)
+    store.set_plan(rid, 30.0 * len(texts), [(i * 30.0, i * 30.0 + 30) for i in range(len(texts))])
+    for i, text in enumerate(texts):
+        store.save_segment(rid, i, i * 30.0, i * 30.0 + 30, text, 100 * (i + 1) / len(texts))
+    store.finish(rid, engine="stt.stand_in", primary="stt.chosen")
+    return rid
+
+
+def test_the_chosen_engine_is_off_for_days(store):
+    """The machine with the good engine is switched off: a new call still gets
+    its title, to-dos and notice. When the machine is back the call is transcribed
+    and refined again, and nothing is sent a second time."""
+    now = datetime.now()
+    soon = (date.today() + timedelta(days=2)).isoformat()
+    rid = _stand_in(store, "new.m4a", now - timedelta(hours=2), ["내일 두 시에 방문하겠습니다"])
+    old = _stand_in(store, "old.m4a", now - timedelta(days=30), ["오래된 통화"])
+    assert store.next_redo() is not None and store.stats()["redo"] == 2
+    queue = store.refine_queue()
+    assert [q["id"] for q in queue["recordings"]] == [rid] and queue["remaining"] == 1  # the old one waits
+
+    store.set_refined(rid, "방문 약속", [], importance=90, todos=["집에 있기"], events=[{"title": "방문", "start": soon}])
+    assert store.claim_todos(rid) == ["집에 있기"] and len(store.claim_events(rid)) == 1
+    assert store.claim_notice(rid, 76) is not None
+    assert store.next_redo()["id"] == rid  # still waits for the chosen engine
+
+    # The machine is back: transcribed again, so it is refined again.
+    store.redo_segment(rid, 0, 0.0, 30.0, "내일 오후 두 시에 방문하겠습니다")
+    store.finish_redo(rid, "stt.chosen")
+    assert store.next_redo()["id"] == old
+    assert rid in [q["id"] for q in store.refine_queue()["recordings"]]
+    store.set_refined(rid, "방문 약속", [], importance=90, todos=["내일 2시 집에 있기"],
+                      events=[{"title": "기사 방문", "start": soon}])
+    # The same things in other words: not sent again.
+    assert store.claim_todos(rid) == [] and store.claim_events(rid) == [] and store.claim_notice(rid, 76) is None
+    assert old not in [q["id"] for q in store.refine_queue()["recordings"]]
+
+
+def test_redone_recording_that_sent_nothing_may_still_send(store):
+    rid = _stand_in(store, "a.m4a", datetime.now(), ["내용"])
+    store.redo_segment(rid, 0, 0.0, 30.0, "내용을 다시 받아씀")
+    store.finish_redo(rid, "stt.chosen")
+    store.set_refined(rid, "제목", [], importance=50, todos=["할 일"])
+    assert store.claim_todos(rid) == ["할 일"]

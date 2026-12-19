@@ -949,7 +949,7 @@ class HaCallNotePanel extends HTMLElement {
       if (s.archived) parts.push(`정리함 ${s.archived.toLocaleString()}`);
       if (s.redo) parts.push(`다시 받아쓰기 대기 ${s.redo.toLocaleString()}`);
       if (s.last_backup) parts.push(`백업 ${s.last_backup.slice(5).replace("-", "/")}`);
-      const eng = { down: "⚠ 음성 인식 엔진이 꺼져 있어 기다리는 중", fallback: "⚠ 주 엔진이 꺼져 있어 최근 녹음만 예비 엔진으로 처리 중", storage: "⚠ 녹음 폴더를 읽을 수 없어 기다리는 중" }[s.engine?.state];
+      const eng = { down: "⚠ 음성 인식 엔진이 꺼져 있어 기다리는 중", fallback: "⚠ 주 엔진이 꺼져 있어 최근 녹음은 예비 엔진으로 받아쓰는 중 (주 엔진이 켜지면 다시 받아써요)", storage: "⚠ 녹음 폴더를 읽을 수 없어 기다리는 중" }[s.engine?.state];
       if (eng) parts.unshift(eng); // first, so a narrow header does not cut it off
       if (s.engine?.purge_days) parts.push(`정리함 음성은 ${s.engine.purge_days}일 뒤 자동 삭제`);
       const mean = this._$("meanMode");
@@ -1499,7 +1499,7 @@ class HaCallNotePanel extends HTMLElement {
       const res = await this._ws({ type: `${DOMAIN}/semantic_search`, query: this._query, ...this._filters() });
       if (token !== this._loadToken) return;
       this._recordings = res.recordings;
-      this._meanInfo = { reranked: !!res.reranked };
+      this._meanInfo = { reranked: !!res.reranked, offline: res.offline || null };
       this._hasMore = false;
       this._renderList();
     } catch (err) {
@@ -1624,7 +1624,9 @@ class HaCallNotePanel extends HTMLElement {
       : meaning
         ? this._meanInfo?.reranked
           ? `질문과 관련 있는 녹음 ${count} · 관련 높은 순`
-          : `뜻이 가까운 녹음 ${count} · 대략적인 순서 (다시 채점 서버가 없어요)`
+          : this._meanInfo?.offline === "embed"
+            ? `낱말이 들어간 녹음 ${count} · 뜻 검색 서버가 꺼져 있어 낱말로만 찾았어요`
+            : `뜻이 가까운 녹음 ${count} · 대략적인 순서 (다시 채점 서버가 ${this._meanInfo?.offline ? "꺼져 있어요" : "없어요"})`
         : `${this._mode === "name" && this._query ? "찾은" : "최근"} 녹음 ${count}`;
     if (!this._recordings.length) {
       listEl.innerHTML = meaning

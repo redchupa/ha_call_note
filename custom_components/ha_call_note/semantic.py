@@ -28,6 +28,7 @@ STRONG_SCORE = 0.3
 MAX_RESULTS = 30
 ROUGH_RESULTS = 20  # shown when there is no re-scoring server
 RERANK_TIMEOUT = 180
+CONNECT_TIMEOUT = 5  # a machine that is switched off must not keep a search waiting
 EMBED_TIMEOUT = 120  # seconds for one request to the embedding server
 
 
@@ -173,7 +174,7 @@ async def embed(hass: Any, url: str, model: str, texts: list[str], kind: str) ->
     async with session.post(
         url,
         json={"model": model, "input": texts, "input_type": kind},
-        timeout=aiohttp.ClientTimeout(total=EMBED_TIMEOUT),
+        timeout=aiohttp.ClientTimeout(total=EMBED_TIMEOUT, connect=CONNECT_TIMEOUT),
     ) as response:
         response.raise_for_status()
         data = await response.json()
@@ -194,7 +195,7 @@ async def rerank(hass: Any, url: str, query: str, documents: list[str]) -> list[
     async with session.post(
         url,
         json={"query": query, "documents": documents},
-        timeout=aiohttp.ClientTimeout(total=RERANK_TIMEOUT),
+        timeout=aiohttp.ClientTimeout(total=RERANK_TIMEOUT, connect=CONNECT_TIMEOUT),
     ) as response:
         response.raise_for_status()
         data = await response.json()

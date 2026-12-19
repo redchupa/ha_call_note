@@ -251,15 +251,25 @@ class CallNoteEngine:
         job = self.hass.async_add_executor_job
         question = meaning_query(query)
         words = meaning_words(question)
-        vector = (await semantic.embed(self.hass, self.embed_url, self.embed_model, [question], "query"))[0]
-        near = await job(self.vectors.nearest, vector, semantic.DENSE_CANDIDATES * 8)
+        # The servers are on another machine that may be switched off. The search
+        # then still answers, with what this machine can do alone: the recordings
+        # that contain the words of the question.
+        offline: str | None = None
+        try:
+            vector = (await semantic.embed(self.hass, self.embed_url, self.embed_model, [question], "query"))[0]
+            near = await job(self.vectors.nearest, vector, semantic.DENSE_CANDIDATES * 8)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            _LOGGER.debug("Meaning search without the embedding server: %s", type(err).__name__)
+            near, offline = [], "embed"
         worded = await job(self.db.word_candidates, words, semantic.WORD_CANDIDATES * 4)
         ids = list(dict.fromkeys([h["recording_id"] for h in near] + [w["recording_id"] for w in worded]))
         rows = await job(lambda: self.db.recordings_by_id(ids, **filters))
         near = [h for h in near if h["recording_id"] in rows][: semantic.DENSE_CANDIDATES]
         worded = [w for w in worded if w["recording_id"] in rows][: semantic.WORD_CANDIDATES]
 
-        if not self.rerank_url:
+        def rough() -> dict[str, Any]:
             order: dict[int, dict[str, Any]] = {}
             for w in worded:  # recordings that say the words first, then the closest in meaning
                 order.setdefault(w["recording_id"], {"score": None, "idx": None, "start_s": None})
@@ -271,7 +281,11 @@ class CallNoteEngine:
             return {
                 "recordings": [{**rows[rec_id], **hit, "recording_id": rec_id, "strength": None} for rec_id, hit in picked],
                 "reranked": False,
+                "offline": offline,
             }
+
+        if not self.rerank_url or offline:
+            return rough()
 
         wanted = list(dict.fromkeys([h["recording_id"] for h in near] + [w["recording_id"] for w in worded]))
         chunks = await job(self.db.chunks_for, wanted)
@@ -293,9 +307,16 @@ class CallNoteEngine:
                 add(w["recording_id"], chunk)
         if not candidates:
             return {"recordings": [], "reranked": True}
-        scores = await semantic.rerank(
-            self.hass, self.rerank_url, question, [chunk["text"][: semantic.DOC_CHARS] for _, chunk in candidates]
-        )
+        try:
+            scores = await semantic.rerank(
+                self.hass, self.rerank_url, question, [chunk["text"][: semantic.DOC_CHARS] for _, chunk in candidates]
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            _LOGGER.debug("Meaning search without the re-scoring server: %s", type(err).__name__)
+            offline = "rerank"
+            return rough()
         best: dict[int, tuple[float, dict[str, Any]]] = {}
         for (rec_id, chunk), score in zip(candidates, scores):
             if rec_id not in best or score > best[rec_id][0]:
