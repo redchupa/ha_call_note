@@ -73,11 +73,13 @@ def signed_in():
     if os.name != "nt":
         return True  # only Windows is handled here
     try:
-        out = subprocess.run(["quser"], capture_output=True, text=True, timeout=10)
+        # Bytes, not text: quser answers in the system's own code page, and
+        # decoding that as UTF-8 fails on a non-English Windows.
+        out = subprocess.run(["quser"], capture_output=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return True
     # quser lists sessions on stdout; with nobody signed in it prints nothing there.
-    return len([line for line in out.stdout.splitlines() if line.strip()]) > 1
+    return len([line for line in (out.stdout or b"").splitlines() if line.strip()]) > 1
 
 
 def power_off():
