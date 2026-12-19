@@ -51,7 +51,7 @@ ATTR_RECORDING_ID = "recording_id"
 DEVICE_MANUFACTURER = "Call Note"
 DEVICE_MODEL = "Service"
 
-VERSION = "0.15.1"
+VERSION = "0.16.1"
 PANEL_URL = "call-note"
 PANEL_TITLE = "통화 노트"
 PANEL_ICON = "mdi:phone-message"
