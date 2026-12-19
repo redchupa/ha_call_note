@@ -43,12 +43,13 @@ SERVICE_RETRANSCRIBE = "retranscribe"
 SERVICE_RETRY_ERRORS = "retry_errors"
 ATTR_RECORDING_ID = "recording_id"
 
-# Sponsor metadata shown on the device page (intentional, see MASTER_PLAN).
-DEVICE_MANUFACTURER = "우*만"
-DEVICE_MODEL = "토스 1000-1261-7813"
-DEVICE_SW_VERSION = "커피 한잔은 사랑입니다"
+# The device registry entry describes the integration plainly: the project's
+# name, the kind of device, and VERSION below as sw_version. Sponsor links
+# belong in the README only (HACS review).
+DEVICE_MANUFACTURER = "Call Note"
+DEVICE_MODEL = "Service"
 
-VERSION = "0.15.0"
+VERSION = "0.15.1"
 PANEL_URL = "call-note"
 PANEL_TITLE = "통화 노트"
 PANEL_ICON = "mdi:phone-message"

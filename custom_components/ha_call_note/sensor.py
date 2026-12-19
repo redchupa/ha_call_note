@@ -21,9 +21,9 @@ from . import CallNoteConfigEntry
 from .const import (
     DEVICE_MANUFACTURER,
     DEVICE_MODEL,
-    DEVICE_SW_VERSION,
     DOMAIN,
     SIGNAL_UPDATED,
+    VERSION,
 )
 
 PARALLEL_UPDATES = 0
@@ -64,7 +64,7 @@ class CallNoteSensor(SensorEntity):
             name="Call Note",
             manufacturer=DEVICE_MANUFACTURER,
             model=DEVICE_MODEL,
-            sw_version=DEVICE_SW_VERSION,
+            sw_version=VERSION,
             entry_type=DeviceEntryType.SERVICE,
         )
         self._stats: dict[str, Any] = {}
