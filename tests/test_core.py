@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import subprocess
 import sys
@@ -124,7 +125,7 @@ def test_plan_forces_cut_without_silence():
 
 def test_plan_merges_tiny_tail():
     plan = audio.plan_segments(60.4, [])
-    assert plan == [(0.0, 30.0), (30.0, 60.4)]
+    assert plan == [(0.0, 30.0), (30.0, 55.4), (55.4, 60.4)]  # joined, then divided again: 30.4 s is too long
 
 
 def test_plan_three_hours_is_bounded():
@@ -987,6 +988,36 @@ def test_storage_gone_is_not_the_recordings_fault(store, tmp_path):
     store.fail(other, "ffmpeg could not decode it")
     assert store.requeue_found([str(gone), "/m/c.m4a"]) == 1  # only the missing one
     assert store.next_job()["id"] == rid and store.stats()["error"] == 1
+
+
+def test_no_piece_is_longer_than_one_whisper_window():
+    # 0.02 s left over after 30 s used to be glued on: a piece of 30.02 s, which the engine fails on.
+    assert audio.plan_segments(30.02, []) == [(0.0, 25.02), (25.02, 30.02)]
+    assert audio.plan_segments(30.02, [(11.0, 12.0)]) == [(0.0, 11.5), (11.5, 30.02)]
+    assert audio.plan_segments(20.5, []) == [(0.0, 20.5)]
+    rng = random.Random(7)
+    for _ in range(3000):
+        duration = round(rng.uniform(0.5, 200), 2)
+        starts = sorted(rng.uniform(0, duration) for _ in range(rng.randrange(12)))
+        plan = audio.plan_segments(duration, [(s, s + rng.uniform(0.2, 1.5)) for s in starts])
+        assert plan[0][0] == 0 and plan[-1][1] == duration
+        assert all(a[1] == b[0] for a, b in zip(plan, plan[1:]))  # nothing left out or read twice
+        assert all(0 < end - start <= audio.MAX_SEGMENT + 0.011 for start, end in plan)
+        assert len(plan) == 1 or plan[-1][1] - plan[-1][0] >= 0.99
+
+
+@pytest.mark.skipif(FFMPEG is None, reason="ffmpeg not installed")
+def test_sliver_over_the_window_is_not_sent(tmp_path):
+    src = tmp_path / "tone.wav"
+    subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=duration=40", str(src)], check=True)
+
+    def seconds(start, end):
+        return len(asyncio.run(audio.decode_segment(FFMPEG, str(src), start, end))) / audio.BYTES_PER_SECOND
+
+    assert seconds(5.0, 35.02) == 30.0
+    assert seconds(5.0, 35.0) == 30.0
+    assert abs(seconds(5.0, 35.5) - 30.5) < 0.02  # real speech is never cut off
+    assert abs(seconds(38.0, 40.0) - 2.0) < 0.02
 
 
 def test_failed_recording_is_read_again_once_its_file_has_grown(store):

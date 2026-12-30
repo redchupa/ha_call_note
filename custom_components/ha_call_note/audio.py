@@ -17,7 +17,8 @@ SAMPLE_RATE = 16000
 BYTES_PER_SECOND = SAMPLE_RATE * 2  # mono, 16-bit
 
 MIN_SEGMENT = 5.0
-MAX_SEGMENT = 30.0
+MAX_SEGMENT = 30.0  # Whisper listens in windows of exactly this length
+SLIVER = 0.1  # seconds over MAX_SEGMENT that are dropped instead of sent
 # A pause this long is a clean place to cut. Shorter ones (a breath between words)
 # are only used when a window has no clean pause, so a word is not cut in half.
 CLEAN_PAUSE = 0.4
@@ -85,7 +86,14 @@ def plan_segments(
         start = cut
     remainder = duration - start
     if segments and remainder < 1.0:
+        # Too short to stand alone: it joins the piece before it. When that gets
+        # longer than max_len, the two are divided again at an earlier point.
         last_start, _ = segments.pop()
+        if duration - last_start > max_len:
+            window = [p for p in pauses if last_start + min_len < p[0] < duration - min_len]
+            cut = round(max(window, key=lambda p: p[1])[0] if window else duration - min_len, 2)
+            segments.append((last_start, cut))
+            last_start = cut
         segments.append((last_start, round(duration, 2)))
     else:
         segments.append((round(start, 2), round(duration, 2)))
@@ -155,4 +163,10 @@ async def decode_segment(ffmpeg: str, path: str, start: float, end: float) -> by
     )
     if code != 0:
         raise AudioError(stderr.strip() or "ffmpeg failed")
+    # A few hundredths of a second in a second window make faster-whisper fail on
+    # the whole piece (word timestamps, IndexError). Rounded cuts and plans made
+    # before v0.18.2 can have such a sliver.
+    limit = int(MAX_SEGMENT * BYTES_PER_SECOND)
+    if limit < len(stdout) <= limit + int(SLIVER * BYTES_PER_SECOND):
+        return stdout[:limit]
     return stdout
