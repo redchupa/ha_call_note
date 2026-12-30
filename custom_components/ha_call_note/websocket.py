@@ -9,9 +9,12 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.components import websocket_api
+from homeassistant.components.http.auth import async_sign_path
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
+from .audio import AudioError
+from .audio_view import DOWNLOAD_URL, mp3_file, recording_file
 from .const import (
     CONF_CALENDAR_ENTITY,
     CONF_FOLDERS,
@@ -24,6 +27,7 @@ from .const import (
     SIGNAL_UPDATED,
 )
 from .db import CATEGORIES, CATEGORY_FILTERS, DIRECTIONS, IMPORTANCE_PARTS, MAX_DIGEST, SUBCATEGORIES, taxonomy
+from .downloads import download_name
 from .outbox import (
     MAX_NOTIFY_TARGETS,
     MAX_PUSH_HOURS,
@@ -35,6 +39,8 @@ from .outbox import (
 from .scanner import delete_file
 
 _LOGGER = logging.getLogger(__name__)
+
+DOWNLOAD_LINK_LIFE = timedelta(minutes=10)
 
 
 @callback
@@ -51,6 +57,7 @@ def async_register(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_replace_in_recording)
     websocket_api.async_register_command(hass, ws_glossary_suggestions)
     websocket_api.async_register_command(hass, ws_set_mark)
+    websocket_api.async_register_command(hass, ws_download_link)
     websocket_api.async_register_command(hass, ws_delete_audio)
     websocket_api.async_register_command(hass, ws_set_importance)
     websocket_api.async_register_command(hass, ws_delete_archived_audio)
@@ -91,6 +98,10 @@ def _db(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg_id:
         connection.send_error(msg_id, "not_loaded", "Call Note is not set up")
         return None
     return entries[0].runtime_data.db
+
+
+def _mp3(hass: HomeAssistant):
+    return hass.config_entries.async_loaded_entries(DOMAIN)[0].runtime_data.mp3
 
 
 @websocket_api.require_admin
@@ -593,6 +604,42 @@ def _folders(hass: HomeAssistant) -> list[str]:
 @websocket_api.require_admin
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): f"{DOMAIN}/download_link",
+        vol.Required("recording_id"): int,
+        vol.Optional("format", default="original"): vol.In(["original", "mp3"]),
+    }
+)
+@websocket_api.async_response
+async def ws_download_link(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """A short-lived link to save one recording. For MP3 it answers once the file is ready."""
+    if _db(hass, connection, msg["id"]) is None:
+        return
+    path = await recording_file(hass, msg["recording_id"])
+    if path is None:
+        connection.send_error(msg["id"], "not_found", "녹음 파일을 찾을 수 없어요. 옮겨졌거나 지워졌을 수 있어요.")
+        return
+    mp3 = msg["format"] == "mp3"
+    if mp3:
+        try:
+            await mp3_file(hass, path)
+        except (AudioError, OSError) as err:
+            _LOGGER.warning("Recording %d could not be converted to MP3 (%s)", msg["recording_id"], type(err).__name__)
+            connection.send_error(msg["id"], "not_converted", "MP3로 바꾸지 못했어요. 원본 받기를 써 주세요.")
+            return
+    name = download_name(path, mp3)
+    url = DOWNLOAD_URL.format(recording_id=msg["recording_id"], filename=name) + ("?format=mp3" if mp3 else "")
+    connection.send_result(
+        msg["id"],
+        {
+            "path": async_sign_path(hass, url, DOWNLOAD_LINK_LIFE, refresh_token_id=connection.refresh_token_id),
+            "name": name,
+        },
+    )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): f"{DOMAIN}/delete_audio",
         vol.Required("recording_id"): int,
         # True also throws away the transcript, summary and memo
@@ -613,6 +660,7 @@ async def ws_delete_audio(hass: HomeAssistant, connection: websocket_api.ActiveC
         connection.send_error(msg["id"], "not_deleted", "The audio file could not be deleted")
         return
     await hass.async_add_executor_job(db.mark_audio_deleted, rec["id"], msg["purge"])
+    await hass.async_add_executor_job(_mp3(hass).clear)  # no copy outlives the recording
     _LOGGER.info("Deleted the audio file of recording %d on the owner's request", rec["id"])
     async_dispatcher_send(hass, SIGNAL_UPDATED)
     connection.send_result(msg["id"], {"freed_bytes": freed})
@@ -638,6 +686,7 @@ async def ws_delete_archived_audio(hass: HomeAssistant, connection: websocket_ap
         )
         return
     folders = _folders(hass)
+    await hass.async_add_executor_job(_mp3(hass).clear)
     count = freed_total = 0
     for row in rows:
         freed = await hass.async_add_executor_job(delete_file, row["path"], folders)

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 import logging
 import os
+import tempfile
 from typing import Any
 
 import voluptuous as vol
@@ -16,10 +18,11 @@ from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.typing import ConfigType
 
 from . import websocket
-from .audio_view import CallNoteAudioView
+from .audio_view import CallNoteAudioView, CallNoteDownloadView
 from .const import (
     ATTR_RECORDING_ID,
     CONF_DB_DIR,
@@ -31,6 +34,7 @@ from .const import (
     SIGNAL_UPDATED,
 )
 from .db import NoteDB
+from .downloads import Mp3Maker
 from .engine import CallNoteEngine
 from .panel import async_remove_panel, async_setup_panel
 
@@ -44,6 +48,7 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 class CallNoteData:
     db: NoteDB
     engine: CallNoteEngine
+    mp3: Mp3Maker
     # The options the engine was started with. Options that are read each time
     # they are used (where to-dos, appointments and notices go) are left out,
     # so changing those does not restart the engine.
@@ -105,6 +110,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     )
     websocket.async_register(hass)
     hass.http.register_view(CallNoteAudioView())
+    hass.http.register_view(CallNoteDownloadView())
     return True
 
 
@@ -128,9 +134,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: CallNoteConfigEntry) -> 
             notification_id=f"{DOMAIN}_db_restored",
         )
     engine = CallNoteEngine(hass, entry, db)
-    entry.runtime_data = CallNoteData(db=db, engine=engine, started_with=_engine_options(entry))
+    mp3 = Mp3Maker(os.path.join(tempfile.gettempdir(), f"{DOMAIN}_mp3"))
+    await hass.async_add_executor_job(mp3.clear)  # left over from a crash
+    entry.runtime_data = CallNoteData(db=db, engine=engine, mp3=mp3, started_with=_engine_options(entry))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
+
+    async def purge_mp3(_now: Any) -> None:
+        await hass.async_add_executor_job(mp3.purge)
+
+    entry.async_on_unload(async_track_time_interval(hass, purge_mp3, timedelta(minutes=15)))
     engine.start()
     await async_setup_panel(hass)
     return True
@@ -148,5 +161,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: CallNoteConfigEntry) ->
         # Background tasks created with entry.async_create_background_task are
         # cancelled by the entry itself on unload.
         await hass.async_add_executor_job(entry.runtime_data.db.close)
+        await hass.async_add_executor_job(entry.runtime_data.mp3.clear)
         async_remove_panel(hass)  # single_config_entry: nothing left to show
     return unloaded

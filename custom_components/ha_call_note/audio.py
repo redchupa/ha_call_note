@@ -92,7 +92,7 @@ def plan_segments(
     return segments
 
 
-async def _run(ffmpeg: str, *args: str) -> tuple[int, bytes, str]:
+async def run_ffmpeg(ffmpeg: str, *args: str) -> tuple[int, bytes, str]:
     proc = await asyncio.create_subprocess_exec(
         ffmpeg,
         "-hide_banner",
@@ -114,7 +114,7 @@ async def analyze(
     ffmpeg: str, path: str, noise_db: int = -35, min_silence: float = SHORTEST_PAUSE
 ) -> tuple[float, list[tuple[float, float]]]:
     """Return (duration, silences) with one decoding pass over the file."""
-    code, _, stderr = await _run(
+    code, _, stderr = await run_ffmpeg(
         ffmpeg,
         "-nostats",
         "-i",
@@ -134,7 +134,7 @@ async def analyze(
 
 async def decode_segment(ffmpeg: str, path: str, start: float, end: float) -> bytes:
     """Decode [start, end) to raw 16 kHz mono s16le PCM."""
-    code, stdout, stderr = await _run(
+    code, stdout, stderr = await run_ffmpeg(
         ffmpeg,
         "-loglevel",
         "error",

@@ -28,7 +28,6 @@ const IMPORTANCE_STEPS = [90, 80, 70, 60, 50, 40, 30, 20, 10];
 const PAGE = 100;
 const SEARCH_LIMIT = 500;
 const SIGN_SECONDS = 6 * 3600; // long enough to listen to a three-hour call
-const DOWNLOAD_SIGN_SECONDS = 600; // the link is used at once
 const LEAD_IN = 2; // start playback a little before the matching sentence
 const MAX_TRIES = 3; // same as MAX_SEGMENT_TRIES in db.py
 const STORE = "ha_call_note.prefs";
@@ -424,6 +423,8 @@ mark { background: var(--cn-mark); color: var(--cn-mark-text); border-radius: 3p
 .player { padding: 10px 14px; border-bottom: 1px solid var(--cn-divider); display: flex; flex-direction: column; gap: 8px; }
 audio { width: 100%; }
 .controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
+.dlrow { display: flex; gap: 6px; margin: 6px 0; font-size: 13px; }
+.dlrow .chip:disabled { opacity: .6; }
 .controls .chip { padding: 3px 10px; }
 .controls label { display: inline-flex; align-items: center; gap: 4px; color: var(--cn-text2); cursor: pointer; }
 .controls .grow { flex: 1; }
@@ -1808,6 +1809,10 @@ class HaCallNotePanel extends HTMLElement {
         ${(rec.todos || []).length ? `<div class="sum"><div class="label">할 일</div><ul>${rec.todos.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></div>` : ""}
         ${(rec.events || []).length ? `<div class="sum"><div class="label">일정</div><ul>${rec.events.map((e) => `<li>${esc(fmtEvent(e))}</li>`).join("")}</ul></div>` : ""}
         <div class="memo"><textarea id="memo" rows="1" maxlength="2000" placeholder="내 메모 (칸을 벗어나면 저장돼요)">${esc(rec.note || "")}</textarea></div>
+        ${rec.audio_deleted_at ? "" : `<div class="dlrow">
+          ${/\.mp3$/i.test(rec.name || "") ? "" : `<button class="chip" data-dl="mp3" title="MP3로 바꿔 이 기기에 저장">MP3 받기</button>`}
+          <button class="chip" data-dl="original" title="녹음 원본 파일을 이 기기에 저장">원본 받기</button>
+        </div>`}
         <div class="player">
           <audio id="audio" controls preload="metadata"></audio>
           <div class="controls">
@@ -1817,7 +1822,6 @@ class HaCallNotePanel extends HTMLElement {
             <button class="chip" data-rate="1.25">1.25×</button>
             <button class="chip" data-rate="1.5">1.5×</button>
             <button class="chip" data-rate="2">2×</button>
-            <button class="chip" id="audioDlBtn" title="녹음 원본 파일을 이 기기에 저장">원본 받기</button>
             <span class="finder" id="finder"></span>
             <span class="grow"></span>
             ${rawToggle}
@@ -1852,7 +1856,6 @@ class HaCallNotePanel extends HTMLElement {
     detailEl.querySelector("#starBtn").addEventListener("click", () => this._toggleStar());
     detailEl.querySelector("#copyBtn").addEventListener("click", (ev) => this._copyExport(ev.currentTarget));
     detailEl.querySelector("#dlBtn").addEventListener("click", () => this._downloadExport());
-    detailEl.querySelector("#audioDlBtn").addEventListener("click", (ev) => this._downloadAudio(ev.currentTarget));
     detailEl.querySelector("#repBtn").addEventListener("click", () => {
       const row = this._$("repRow");
       row.hidden = !row.hidden;
@@ -1864,6 +1867,10 @@ class HaCallNotePanel extends HTMLElement {
     detailEl.querySelector("#impRow").addEventListener("change", (ev) => this._onImpChange(ev));
     this._renderImpRow();
     if (rec.audio_deleted_at) detailEl.querySelector(".player").hidden = true;
+    detailEl.querySelector(".dlrow")?.addEventListener("click", (ev) => {
+      const b = ev.target.closest("button");
+      if (b) this._downloadAudio(b, b.dataset.dl);
+    });
     detailEl.querySelector(".controls").addEventListener("click", (ev) => {
       const b = ev.target.closest("button");
       if (!b) return;
@@ -2046,36 +2053,29 @@ class HaCallNotePanel extends HTMLElement {
     this.shadowRoot.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setTimeout(() => URL.revokeObjectURL(url), 10000); // the Android app reads it a little later
   }
 
-  // The recording itself, as it is on the server.
-  async _downloadAudio(button) {
+  // The recording as a file: as it is on the server, or as MP3 (made there first).
+  async _downloadAudio(button, format) {
     const { rec } = this._detail;
+    const label = button.textContent;
     button.disabled = true;
+    if (format === "mp3") button.textContent = "MP3 만드는 중…";
     try {
-      const { path } = await this._ws({
-        type: "auth/sign_path",
-        path: `/api/${DOMAIN}/audio/${rec.id}?download=1`,
-        expires: DOWNLOAD_SIGN_SECONDS,
-      });
-      // Ask for one byte first: a file that is gone gets a message here, not a broken download.
-      const probe = await fetch(path, { headers: { Range: "bytes=0-0" } });
-      probe.body?.cancel().catch(() => {});
-      if (!probe.ok) {
-        throw new Error(probe.status === 404 ? "녹음 파일을 찾을 수 없어요. 옮겨졌거나 지워졌을 수 있어요." : `서버 응답 ${probe.status}`);
-      }
+      const { path, name } = await this._ws({ type: `${DOMAIN}/download_link`, recording_id: rec.id, format });
       const a = document.createElement("a");
       a.href = path;
-      a.download = ""; // the server gives the file name
+      a.download = name;
       this.shadowRoot.appendChild(a);
       a.click();
       a.remove();
-      this._toast("원본 파일을 받고 있어요");
+      this._toast(format === "mp3" ? "MP3 파일을 받고 있어요" : "원본 파일을 받고 있어요");
     } catch (err) {
-      this._toast(`원본을 받지 못했어요: ${err.message || err}`, true);
+      this._toast(`파일을 받지 못했어요: ${err.message || err}`, true);
     } finally {
       button.disabled = false;
+      button.textContent = label;
     }
   }
 

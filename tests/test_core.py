@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import types
 from urllib.parse import unquote
 
 import pytest
@@ -31,6 +32,11 @@ fp = _load("filename_parser")
 audio = _load("audio")
 db_mod = _load("db")
 scanner = _load("scanner")
+# downloads.py uses audio.py next to it, so it is loaded as part of a package.
+_package = types.ModuleType("hcn")
+_package.__path__ = [str(COMP)]
+sys.modules["hcn"] = _package
+downloads = importlib.import_module("hcn.downloads")
 
 MTIME = datetime(2026, 1, 2, 3, 4, 5)
 
@@ -630,16 +636,51 @@ def test_ffmpeg_analyze_and_decode(tmp_path):
 
 
 def test_downloaded_recording_keeps_its_name():
-    header = scanner.attachment_header("/media/rec/통화 홍길동_261213_180316.M4A")
-    assert header.isascii()
-    assert 'filename="recording.m4a"' in header
-    assert unquote(header.split("filename*=UTF-8''")[1]) == "통화 홍길동_261213_180316.M4A"
-    assert 'filename="Voice 001.m4a"' in scanner.attachment_header("/media/rec/Voice 001.m4a")
-    # Nothing in a name may end the quoted part, start a new header, or break the encoding.
-    for name in ('a"; x="b.m4a', "a\r\nX-Evil: 1.m4a", "bad\udcff.m4a"):
-        odd = scanner.attachment_header("/media/rec/" + name)
-        assert odd.startswith('attachment; filename="recording.m4a"; filename*=')
-        assert odd.isascii() and odd.isprintable()
+    name = downloads.download_name("/media/rec/통화 홍길동_261213_180316.M4A")
+    assert name == "통화 홍길동_261213_180316.m4a"
+    assert downloads.download_name("/media/rec/통화 홍길동_261213_180316.M4A", mp3=True) == "통화 홍길동_261213_180316.mp3"
+    header = downloads.attachment_header(name)
+    assert header.isascii() and 'filename="recording.m4a"' in header
+    assert unquote(header.split("filename*=UTF-8''")[1]) == name
+    assert 'filename="Voice 001.m4a"' in downloads.attachment_header("Voice 001.m4a")
+    # Nothing in a name may break the URL, end the quoted part or start a new header.
+    for odd in ('a"; x="b.m4a', "a\r\nX-Evil: 1.m4a", "bad\udcff.m4a", "50% #1?.m4a", "   .m4a"):
+        safe = downloads.download_name("/media/rec/" + odd)
+        assert safe.endswith(".m4a") and safe.isprintable() and not set(safe) & set('"%#?/\\')
+        header = downloads.attachment_header(safe)
+        assert header.isascii() and header.isprintable() and header.count('"') == 2
+
+
+@pytest.mark.skipif(FFMPEG is None, reason="ffmpeg not installed")
+def test_mp3_copy_is_made_once_and_cleared(tmp_path):
+    src = tmp_path / "통화 홍길동.m4a"
+    subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=duration=8", "-c:a", "aac", str(src)], check=True)
+    before = src.read_bytes()
+    maker = downloads.Mp3Maker(str(tmp_path / "mp3"))
+
+    async def both():
+        return await asyncio.gather(maker.get(FFMPEG, str(src)), maker.get(FFMPEG, str(src)))
+
+    first, second = asyncio.run(both())
+    assert first == second and os.listdir(tmp_path / "mp3") == [os.path.basename(first)]
+    duration, _ = asyncio.run(audio.analyze(FFMPEG, first))
+    assert abs(duration - 8) < 0.2
+    assert src.read_bytes() == before
+    maker.purge()
+    assert os.path.isfile(first)  # still fresh
+    os.utime(first, (1, 1))
+    maker.purge()
+    assert not os.path.exists(first)
+
+    broken = tmp_path / "broken.m4a"
+    broken.write_bytes(b"not audio")
+    with pytest.raises(downloads.AudioError):
+        asyncio.run(downloads.Mp3Maker(str(tmp_path / "mp3")).get(FFMPEG, str(broken)))
+    assert os.listdir(tmp_path / "mp3") == []
+    maker.clear()
+    assert not (tmp_path / "mp3").exists()
+    already = str(tmp_path / "a.MP3")
+    assert asyncio.run(maker.get(FFMPEG, already)) == already  # nothing to convert
 
 
 def test_playable_path_only_inside_watched_folders(tmp_path):

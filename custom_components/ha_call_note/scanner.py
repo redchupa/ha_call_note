@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
-from urllib.parse import quote
 
 # Synology keeps thumbnails in @eaDir and deleted files in #recycle.
 _SKIP_DIR_PREFIXES = (".", "@", "#")
@@ -120,20 +119,6 @@ def sizes(paths: list[str]) -> dict[str, int]:
         except OSError:
             continue
     return result
-
-
-def attachment_header(path: str) -> str:
-    """Content-Disposition that saves the file under its own name.
-
-    Recording names are mostly Korean, which a plain filename= cannot carry:
-    filename* (RFC 5987) has the real name, filename= a plain one for clients
-    that do not read it.
-    """
-    name = os.path.basename(path)
-    plain = name if name.isascii() and name.isprintable() and not set(name) & set('"\\') else (
-        "recording" + os.path.splitext(name)[1].lower()
-    )
-    return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name, safe='', errors='replace')}"
 
 
 def playable_path(path: str, folders: list[str]) -> str | None:
