@@ -373,11 +373,19 @@ class CallNoteEngine:
             for path in gone.intersection(found):
                 await self.hass.async_add_executor_job(delete_file, path, self.folders)
             new = {p: f for p, f in found.items() if p not in known}
-            if not new:
+            failed = await self.hass.async_add_executor_job(self.db.failed_sizes)
+            changed = {p: found[p] for p, size in failed.items() if p in found and found[p].size != size}
+            if not new and not changed:
                 return 0
             # A file still being uploaded keeps growing: check its size twice.
             await asyncio.sleep(STABLE_WAIT)
-            now_sizes = await self.hass.async_add_executor_job(sizes, list(new))
+            now_sizes = await self.hass.async_add_executor_job(sizes, [*new, *changed])
+            settled = {p: f.size for p, f in changed.items() if now_sizes.get(p) == f.size}
+            again = await self.hass.async_add_executor_job(self.db.requeue_changed, settled)
+            if again:
+                _LOGGER.info("%d recording(s) that failed have a new file and are back in the queue", again)
+                self._notify()
+                self.wake()
             added = 0
             for path, file in new.items():
                 if now_sizes.get(path) != file.size:

@@ -921,6 +921,39 @@ class NoteDB:
             self._conn.commit()
         return len(ids)
 
+    def failed_sizes(self) -> dict[str, int]:
+        """path -> size at registration, for every recording that failed."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT path, size FROM recordings WHERE status = ? AND audio_deleted_at IS NULL",
+                (STATUS_ERROR,),
+            ).fetchall()
+        return {row["path"]: row["size"] for row in rows}
+
+    def requeue_changed(self, now_sizes: dict[str, int]) -> int:
+        """Failed recordings whose file is no longer the one that failed are read
+        again from the start. Phones upload a call while it is still being
+        recorded, and that first part cannot be decoded."""
+        count = 0
+        with self._lock:
+            for path, size in now_sizes.items():
+                row = self._conn.execute(
+                    "SELECT id FROM recordings WHERE path = ? AND status = ? AND size != ?"
+                    " AND audio_deleted_at IS NULL",
+                    (path, STATUS_ERROR, size),
+                ).fetchone()
+                if row is None:
+                    continue
+                self._conn.execute("DELETE FROM segments WHERE recording_id = ?", (row["id"],))
+                self._conn.execute(
+                    "UPDATE recordings SET status = ?, size = ?, error = NULL, plan = NULL,"
+                    " duration = NULL, progress = 0 WHERE id = ?",
+                    (STATUS_PENDING, size, row["id"]),
+                )
+                count += 1
+            self._conn.commit()
+        return count
+
     def next_redo(self) -> dict[str, Any] | None:
         """The newest recording waiting to be transcribed again."""
         with self._lock:

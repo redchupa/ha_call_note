@@ -989,6 +989,28 @@ def test_storage_gone_is_not_the_recordings_fault(store, tmp_path):
     assert store.next_job()["id"] == rid and store.stats()["error"] == 1
 
 
+def test_failed_recording_is_read_again_once_its_file_has_grown(store):
+    when = datetime(2026, 5, 1)
+    grown = store.add_recording("/m/long.m4a", "long.m4a", 100, "call", None, when)
+    broken = store.add_recording("/m/broken.m4a", "broken.m4a", 100, "call", None, when)
+    done = store.add_recording("/m/done.m4a", "done.m4a", 100, "call", None, when)
+    store.set_plan(grown, 5.0, [(0.0, 5.0), (5.0, 9.0)])
+    store.save_segment(grown, 0, 0.0, 5.0, "앞부분", 50.0)
+    store.fail(grown, "Invalid data found when processing input")
+    store.fail(broken, "Invalid data found when processing input")
+    store.set_plan(done, 5.0, [(0.0, 5.0)])
+    store.save_segment(done, 0, 0.0, 5.0, "끝난 녹음", 100.0)
+    store.finish(done, "stt.x", "stt.x")
+    assert store.failed_sizes() == {"/m/long.m4a": 100, "/m/broken.m4a": 100}
+    now = {"/m/long.m4a": 300, "/m/broken.m4a": 100, "/m/done.m4a": 300}
+    assert store.requeue_changed(now) == 1  # not the one whose file is the same, nor a finished one
+    job = store.next_job()
+    assert job["id"] == grown and job["size"] == 300 and job["plan"] is None
+    assert store.done_segment_count(grown) == 0 and store.done_segment_count(done) == 1
+    store.fail(grown, "Invalid data found when processing input")
+    assert store.requeue_changed(now) == 0  # the same file is not tried for ever
+
+
 def test_folders_that_may_never_be_watched(tmp_path):
     config = tmp_path / "config"
     (config / "www").mkdir(parents=True)
