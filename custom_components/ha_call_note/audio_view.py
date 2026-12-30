@@ -4,6 +4,9 @@ The panel asks Home Assistant to sign this URL (auth/sign_path) because an
 <audio> element cannot send the bearer token. aiohttp's FileResponse answers
 Range requests, so the player can jump anywhere in a three-hour file without
 downloading it first.
+
+With ?download=1 the same file is sent as an attachment, untouched and under
+its own name ("원본 받기"). The query is part of what gets signed.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ from homeassistant.components.http import KEY_HASS, KEY_HASS_USER, HomeAssistant
 
 from .const import CONF_FOLDERS, DOMAIN
 from .engine import parse_folders
-from .scanner import playable_path
+from .scanner import attachment_header, playable_path
 
 AUDIO_URL = f"/api/{DOMAIN}/audio/{{recording_id}}"
 
@@ -65,11 +68,11 @@ class CallNoteAudioView(HomeAssistantView):
             return web.Response(status=HTTPStatus.NOT_FOUND)
 
         ext = path[path.rfind(".") :].lower() if "." in path else ""
-        return web.FileResponse(
-            path,
-            headers={
-                "Content-Type": _CONTENT_TYPES.get(ext, "application/octet-stream"),
-                "Cache-Control": "private, no-store",
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        headers = {
+            "Content-Type": _CONTENT_TYPES.get(ext, "application/octet-stream"),
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if request.query.get("download") == "1":
+            headers["Content-Disposition"] = attachment_header(path)
+        return web.FileResponse(path, headers=headers)

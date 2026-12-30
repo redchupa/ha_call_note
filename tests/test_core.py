@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from urllib.parse import unquote
 
 import pytest
 
@@ -626,6 +627,19 @@ def test_ffmpeg_analyze_and_decode(tmp_path):
 
     with pytest.raises(audio.AudioError):
         asyncio.run(audio.analyze(FFMPEG, str(tmp_path / "missing.m4a")))
+
+
+def test_downloaded_recording_keeps_its_name():
+    header = scanner.attachment_header("/media/rec/통화 홍길동_261213_180316.M4A")
+    assert header.isascii()
+    assert 'filename="recording.m4a"' in header
+    assert unquote(header.split("filename*=UTF-8''")[1]) == "통화 홍길동_261213_180316.M4A"
+    assert 'filename="Voice 001.m4a"' in scanner.attachment_header("/media/rec/Voice 001.m4a")
+    # Nothing in a name may end the quoted part, start a new header, or break the encoding.
+    for name in ('a"; x="b.m4a', "a\r\nX-Evil: 1.m4a", "bad\udcff.m4a"):
+        odd = scanner.attachment_header("/media/rec/" + name)
+        assert odd.startswith('attachment; filename="recording.m4a"; filename*=')
+        assert odd.isascii() and odd.isprintable()
 
 
 def test_playable_path_only_inside_watched_folders(tmp_path):
